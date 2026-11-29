@@ -107,6 +107,8 @@ export interface NERPrediction {
    * fully-scanned portion.
    */
   coverageChars: number;
+  /** True when the result came from the prediction cache, not from a scan. */
+  cached?: boolean;
 }
 
 /**
