@@ -52,6 +52,36 @@ beforeEach(async () => {
   await server.initialize();
 });
 
+describe("server mode: per-call policy", () => {
+  it("should leave out the types a call skips", async () => {
+    const body = await post("/v1/sessions/p1/anonymize", { text: "anna@example.com on 2024-03-15", skipTypes: ["DATE"] });
+
+    expect(body.text).toBe('<PII type="EMAIL" id="1"/> on 2024-03-15');
+  });
+
+  it("should take the policy from the header when the body names none", async () => {
+    const response = await server.handle(
+      new Request("http://rehydra/v1/sessions/p2/anonymize", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TOKEN}`,
+          "Content-Type": "application/json",
+          "X-Rehydra-Policy": JSON.stringify({ skipTypes: ["EMAIL"] }),
+        },
+        body: JSON.stringify({ text: "anna@example.com on 2024-03-15" }),
+      }),
+    );
+
+    expect(((await response.json()) as any).text).toContain("anna@example.com");
+  });
+
+  it("should refuse types and skipTypes together", async () => {
+    const response = await call("POST", "/v1/sessions/p3/anonymize", { text: "x", types: ["EMAIL"], skipTypes: ["DATE"] });
+
+    expect(response.status).toBe(400);
+  });
+});
+
 describe("server mode", () => {
   it("should answer health checks without a token", async () => {
     const response = await call("GET", "/healthz", undefined, "");

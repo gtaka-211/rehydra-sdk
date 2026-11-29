@@ -191,11 +191,13 @@ export function createRehydraFetch(
       const countsByType: Record<string, number> = {};
       let totalEntities = 0;
 
+      const callPolicy =
+        init?.rehydra?.policy === undefined ? policy : { ...policy, ...init.rehydra.policy };
       for (let i = 0; i < texts.length; i++) {
         const result = await session.anonymize(
           texts[i]!,
           config.locale,
-          policy,
+          callPolicy,
         );
         anonymizedTexts.push(result.anonymizedText);
         for (const [type, count] of Object.entries(result.stats.countsByType)) {

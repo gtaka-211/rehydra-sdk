@@ -51,6 +51,8 @@ export interface RehydraFetchInit extends RequestInit {
     sessionId?: string;
     /** The provider's API format; overrides the configured provider. */
     provider?: "openai" | "anthropic" | "auto";
+    /** Policy for this call, laid over the configured one. */
+    policy?: Partial<AnonymizationPolicy>;
   };
 }
 

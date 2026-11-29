@@ -645,6 +645,15 @@ export class Anonymizer {
   }
 
   /**
+   * The policy this anonymizer applies when a call brings none: the defaults
+   * with what its configuration changed (secrets, semantic masking, …).
+   * A caller that wants "everything but these types" starts from it.
+   */
+  getDefaultPolicy(): AnonymizationPolicy {
+    return this.defaultPolicy;
+  }
+
+  /**
    * Anonymizes text, replacing PII with placeholder tags
    * @param text - Input text to anonymize
    * @param locale - Optional locale hint (e.g., 'de-DE', 'en-US')

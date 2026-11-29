@@ -12,7 +12,7 @@ import type {
 import { walkJson } from "../utils/json-walk.js";
 import type { KeyProvider } from "../crypto/index.js";
 import { decryptPIIMap, encryptPIIMap } from "../crypto/index.js";
-import { rehydrate as rehydrateText } from "../pipeline/tagger.js";
+import { parsePIIMapKey, rehydrate as rehydrateText } from "../pipeline/tagger.js";
 import type { RawPIIMap } from "../pipeline/tagger.js";
 import type {
   AnonymizerSession,
@@ -57,6 +57,12 @@ function queuesFor(storage: PIIStorageProvider): Map<string, Promise<void>> {
   }
   return queues;
 }
+
+/**
+ * Type of the entry that keeps a forgotten value's id from being used again.
+ * It has no value and no placeholder.
+ */
+const FORGOTTEN = "FORGOTTEN";
 
 /** Runs `task` after every earlier write to the same session has settled. */
 function runExclusive<T>(
@@ -301,6 +307,72 @@ export class AnonymizerSessionImpl implements AnonymizerSession {
     return runExclusive(this.storage, this.sessionId, () =>
       this.storage.delete(this.sessionId)
     );
+  }
+
+  /**
+   * How many different values this session holds, by type. Counts values,
+   * not occurrences: a name that came up in twenty messages counts once.
+   */
+  async valueCounts(): Promise<Record<string, number>> {
+    const stored = await this.storage.load(this.sessionId);
+    const counts: Record<string, number> = {};
+    if (stored === null) return counts;
+    const map = await decryptPIIMap(stored.piiMap, await this.keyProvider.getKey());
+    for (const key of map.keys()) {
+      const type = parsePIIMapKey(key)?.type as string | undefined;
+      if (type !== undefined && type !== FORGOTTEN) counts[type] = (counts[type] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  /**
+   * Removes values from this session's map, for a person's request to be
+   * forgotten. Their placeholders can't be restored afterwards. Matching
+   * ignores case; with `contains`, a stored value that contains one of the
+   * given strings goes too ("Dr. Anna Schmidt" for "Anna Schmidt").
+   *
+   * @returns The number of map entries removed
+   */
+  async forget(values: string[], options: { contains?: boolean } = {}): Promise<number> {
+    const wanted = values.map((value) => value.trim().toLowerCase()).filter((value) => value !== "");
+    if (wanted.length === 0) return 0;
+    const exact = new Set(wanted);
+
+    return runExclusive(this.storage, this.sessionId, async () => {
+      const stored = await this.storage.load(this.sessionId);
+      if (stored === null) return 0;
+      const key = await this.keyProvider.getKey();
+      const map = await decryptPIIMap(stored.piiMap, key);
+
+      let removed = 0;
+      let highest = 0;
+      for (const [mapKey, value] of map) {
+        const parsed = parsePIIMapKey(mapKey);
+        if ((parsed?.type as string | undefined) === FORGOTTEN) {
+          // An earlier mark: carried over below
+          if (typeof parsed?.id === "number") highest = Math.max(highest, parsed.id);
+          map.delete(mapKey);
+          continue;
+        }
+        const held = value.trim().toLowerCase();
+        if (held === "") continue;
+        const matches =
+          exact.has(held) || (options.contains === true && wanted.some((given) => held.includes(given)));
+        if (matches) {
+          map.delete(mapKey);
+          removed++;
+          if (typeof parsed?.id === "number") highest = Math.max(highest, parsed.id);
+        }
+      }
+      // Ids are counted up from the highest one in the map. Without a mark, a
+      // forgotten value's id would be given to the next new value, and a
+      // placeholder someone still holds would start meaning someone else.
+      if (highest > 0) map.set(`${FORGOTTEN}_${highest}`, "");
+      if (removed > 0) {
+        await this.storage.save(this.sessionId, await encryptPIIMap(map, key), stored.metadata);
+      }
+      return removed;
+    });
   }
 
   async exists(): Promise<boolean> {

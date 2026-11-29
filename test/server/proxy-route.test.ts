@@ -205,6 +205,24 @@ describe("server mode: session proxy routes", () => {
     expect(((await response.json()) as any).data[0].id).toBe("model-1");
   });
 
+  it("should apply the policy a request names, and keep the header to itself", async () => {
+    await message("s1", "Write to anna@example.com or call +49 30 1234567", {
+      headers: { "X-Rehydra-Policy": JSON.stringify({ skipTypes: ["EMAIL"] }) },
+    });
+
+    expect(seen[0]!.body.messages[0].content).toBe('Write to anna@example.com or call <PII type="PHONE" id="1"/>');
+    expect(seen[0]!.headers["x-rehydra-policy"]).toBeUndefined();
+  });
+
+  it("should refuse a policy it cannot read", async () => {
+    const notJson = await message("s1", "hi", { headers: { "X-Rehydra-Policy": "skip EMAIL" } });
+    const unknown = await message("s1", "hi", { headers: { "X-Rehydra-Policy": JSON.stringify({ skipTypes: ["NOPE"] }) } });
+    const both = await message("s1", "hi", { headers: { "X-Rehydra-Policy": JSON.stringify({ types: ["EMAIL"], skipTypes: ["PHONE"] }) } });
+
+    expect([notJson.status, unknown.status, both.status]).toEqual([400, 400, 400]);
+    expect(seen).toHaveLength(0);
+  });
+
   it("should answer 404 for an upstream it does not know", async () => {
     const response = await api("POST", "/v1/sessions/s1/proxy/other/v1/messages", { messages: [] }, { "X-Rehydra-Token": TOKEN });
 
@@ -217,6 +235,48 @@ describe("server mode: session proxy routes", () => {
 
     expect(response.status).toBe(400);
     expect(seen).toHaveLength(0);
+  });
+
+  it("should say how many different values a session holds, never which", async () => {
+    await message("s1", "anna@example.com, again anna@example.com, then bert@example.com and +49 30 1234567");
+
+    const stats = (await (await api("GET", "/v1/sessions/s1/stats")).json()) as any;
+    const empty = (await (await api("GET", "/v1/sessions/none/stats")).json()) as any;
+
+    expect(stats).toEqual({ values: { EMAIL: 2, PHONE: 1 }, total: 3 });
+    expect(empty).toEqual({ values: {}, total: 0 });
+  });
+
+  it("should forget values on request, so their placeholders stay placeholders", async () => {
+    await message("s1", "anna@example.com and bert@example.com and +49 30 1234567");
+
+    const exact = (await (await api("POST", "/v1/sessions/s1/forget", { values: ["ANNA@example.com", "nobody@example.com"] })).json()) as any;
+    const contains = (await (await api("POST", "/v1/sessions/s1/forget", { values: ["bert@"], contains: true })).json()) as any;
+    const shown = (await (await api("POST", "/v1/sessions/s1/rehydrate", {
+      text: '<PII type="EMAIL" id="1"/> <PII type="EMAIL" id="2"/> <PII type="PHONE" id="3"/>',
+      caller: "display",
+    })).json()) as any;
+
+    expect(exact).toEqual({ forgotten: 1 });
+    expect(contains).toEqual({ forgotten: 1 });
+    expect(shown.text).toBe('<PII type="EMAIL" id="1"/> <PII type="EMAIL" id="2"/> +49 30 1234567');
+    expect(((await (await api("GET", "/v1/sessions/s1/stats")).json()) as any).total).toBe(1);
+  });
+
+  it("should not reuse a forgotten value's id for another value", async () => {
+    await message("s1", "anna@example.com and bert@example.com");
+    await api("POST", "/v1/sessions/s1/forget", { values: ["bert@example.com"] });
+
+    await message("s1", "carl@example.com");
+
+    // A placeholder the model still holds must never start meaning someone else
+    expect(seen[1]!.body.messages[0].content).not.toBe('<PII type="EMAIL" id="2"/>');
+  });
+
+  it("should refuse a forget request without values", async () => {
+    const response = await api("POST", "/v1/sessions/s1/forget", { values: [] });
+
+    expect(response.status).toBe(400);
   });
 
   it("should refuse upstreams it cannot use at startup", () => {

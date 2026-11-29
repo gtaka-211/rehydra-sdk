@@ -181,9 +181,13 @@ rehydra serve --socket /run/rehydra.sock --token "$REHYDRA_SERVE_TOKEN" \
 | `POST /v1/sessions/{id}/rehydrate` | `{ "text" \| "json", "caller": "display" }` restores ordinary PII for showing to the person allowed to see it. `{ …, "caller": "tool", "tool": "send_email", "target": "https://…" }` also fills in the credentials that tool and target may use |
 | `PUT /v1/sessions/{id}/credentials/{name}` | Adds a credential for one session (`username`, `password`, `tools`, `hosts`, `description`). Inline values only, write-only, never stored in the PII map |
 | `DELETE /v1/sessions/{id}` | Drops the session's PII map and credentials |
+| `GET /v1/sessions/{id}/stats` | How many different values the session holds, by type (`{ "values": { "PERSON": 3 }, "total": 3 }`). Never the values |
+| `POST /v1/sessions/{id}/forget` | `{ "values": […], "contains"?: true }` removes these values from the session's map, for a person's request to be forgotten. Their placeholders can't be restored afterwards |
 | `* /v1/sessions/{id}/proxy/{upstream}/…` | Forwards the request to a provider named with `--upstream`: anonymized on the way out, rehydrated on the way back, with the session's map |
 
 To carry a session's model requests as well, name the providers: `--upstream claude=anthropic@https://api.anthropic.com,gateway=openai@http://127.0.0.1:8080`. A client then uses `http://127.0.0.1:8788/v1/sessions/{id}/proxy/claude` as its base URL. The model sees the same placeholders the `anonymize` and `rehydrate` calls of that session use, and one name model serves both. On these routes `Authorization` and `x-api-key` belong to the provider and are passed on, so the server's token goes in `X-Rehydra-Token`. `--forward-headers` lists the request headers passed on, or `all`. Session credentials added with `PUT …/credentials` are not filled in on these routes; server-wide ones are.
+
+A call can bring its own policy: `"skipTypes": ["DATE", "URL"]` (or `"types"`) in the body of `anonymize`, or for any route in the header `X-Rehydra-Policy: {"skipTypes":["DATE","URL"]}`. One server can so serve tenants with different rules. No `X-Rehydra-…` header is passed on to a provider.
 
 Every other `/v1` route needs `Authorization: Bearer <token>` or `X-Rehydra-Token: <token>`. Without `--token` or `REHYDRA_SERVE_TOKEN`, `serve` generates one and prints it. It listens on `127.0.0.1:8788` or on `--socket`. JSON payloads round-trip without string-escaping problems. Tools listed in `--redact-tools` get their arguments back with placeholders. Logs and the `onRequest` hook carry types and counts, never values.
 

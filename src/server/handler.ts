@@ -72,7 +72,9 @@ export interface RehydraServerConfig {
 
 export interface ServerRequestInfo {
   method: string;
-  route: "healthz" | "instruction" | "anonymize" | "rehydrate" | "credentials" | "delete" | "proxy" | "unknown";
+  route:
+    | "healthz" | "instruction" | "anonymize" | "rehydrate" | "credentials" | "delete"
+    | "proxy" | "stats" | "forget" | "unknown";
   status: number;
   countsByType?: Record<string, number>;
 }
@@ -94,11 +96,16 @@ const SESSION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const UPSTREAM_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 const PROXY_PATH = /^\/v1\/sessions\/([^/]+)\/proxy\/([^/]+)(\/.*)?$/;
 const TOKEN_HEADER = "x-rehydra-token";
-/** Never passed on: they describe this hop, or carry the server's own token. */
-const NOT_FORWARDED = new Set([
+const POLICY_HEADER = "x-rehydra-policy";
+/** Never passed on: they describe this hop. So is every `x-rehydra-` header, which is ours. */
+const HOP_HEADERS = new Set([
   "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
-  "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding", TOKEN_HEADER,
+  "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding",
 ]);
+const notForwarded = (header: string): boolean => {
+  const name = header.toLowerCase();
+  return HOP_HEADERS.has(name) || name.startsWith("x-rehydra-");
+};
 const ALL_TYPES = new Set<string>(Object.values(PIIType));
 
 function json(status: number, body: unknown): Response {
@@ -190,17 +197,59 @@ function stringList(value: unknown, key: string): string[] | undefined {
   return value;
 }
 
-/** A per-call policy that detects only the listed types (credentials are always on). */
-function typesPolicy(types: string[] | undefined): Partial<AnonymizationPolicy> | undefined {
-  if (types === undefined) return undefined;
+function knownTypes(types: string[]): PIIType[] {
   const unknown = types.filter((type) => !ALL_TYPES.has(type));
   if (unknown.length > 0) throw new HttpError(400, `Unknown PII types: ${unknown.join(", ")}`);
-  const selected = new Set(types as PIIType[]);
-  return {
-    enabledTypes: selected,
-    regexEnabledTypes: selected,
-    nerEnabledTypes: new Set(NER_PII_TYPES.filter((type) => selected.has(type))),
-  };
+  return types as PIIType[];
+}
+
+/**
+ * A per-call policy (credentials are always on): only the listed `types`, or
+ * everything the server detects by default except `skipTypes`.
+ */
+function typesPolicy(
+  types: string[] | undefined,
+  skipTypes: string[] | undefined,
+  defaults: AnonymizationPolicy,
+): Partial<AnonymizationPolicy> | undefined {
+  if (types !== undefined && skipTypes !== undefined) {
+    throw new HttpError(400, "Send types or skipTypes, not both");
+  }
+  if (types !== undefined) {
+    const selected = new Set(knownTypes(types));
+    return {
+      enabledTypes: selected,
+      regexEnabledTypes: selected,
+      nerEnabledTypes: new Set(NER_PII_TYPES.filter((type) => selected.has(type))),
+    };
+  }
+  if (skipTypes !== undefined) {
+    const skipped = new Set(knownTypes(skipTypes));
+    const without = (set: Set<PIIType>): Set<PIIType> => new Set([...set].filter((type) => !skipped.has(type)));
+    return {
+      enabledTypes: without(defaults.enabledTypes),
+      regexEnabledTypes: without(defaults.regexEnabledTypes),
+      nerEnabledTypes: without(defaults.nerEnabledTypes),
+    };
+  }
+  return undefined;
+}
+
+/** The policy a request names in its `X-Rehydra-Policy` header: `{"types": […]}` or `{"skipTypes": […]}`. */
+function headerPolicy(request: Request, defaults: AnonymizationPolicy): Partial<AnonymizationPolicy> | undefined {
+  const header = request.headers.get(POLICY_HEADER);
+  if (header === null) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(header);
+  } catch {
+    throw new HttpError(400, "X-Rehydra-Policy must be JSON");
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new HttpError(400, "X-Rehydra-Policy must be a JSON object");
+  }
+  const body = value as Record<string, unknown>;
+  return typesPolicy(stringList(body.types, "types"), stringList(body.skipTypes, "skipTypes"), defaults);
 }
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {
@@ -220,6 +269,8 @@ function addCounts(target: Record<string, number>, counts: Record<string, number
  * | `POST /v1/sessions/{id}/rehydrate` | `{ text } \| { json }` with `caller: "display"` or `caller: "tool"`, `tool`, optional `target` |
  * | `PUT /v1/sessions/{id}/credentials/{name}` | Adds a credential for one session; write-only |
  * | `DELETE /v1/sessions/{id}` | Drops the session's PII map and credentials |
+ * | `GET /v1/sessions/{id}/stats` | How many different values the session holds, by type. Never values |
+ * | `POST /v1/sessions/{id}/forget` | `{ values, contains? }`: removes these values from the session's map |
  * | `* /v1/sessions/{id}/proxy/{upstream}/…` | Forwards to a configured provider: anonymized out, rehydrated back |
  */
 export function createRehydraServer(config: RehydraServerConfig): RehydraServer {
@@ -290,10 +341,17 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     sessionCredentials.set(id, { configs, store });
   }
 
-  async function anonymize(id: string, body: Record<string, unknown>): Promise<{ response: unknown; countsByType: Record<string, number> }> {
+  async function anonymize(
+    id: string,
+    body: Record<string, unknown>,
+    fromHeader: Partial<AnonymizationPolicy> | undefined,
+  ): Promise<{ response: unknown; countsByType: Record<string, number> }> {
     const input = payload(body);
     const locale = optionalString(body, "locale") ?? config.locale;
-    const policy = typesPolicy(stringList(body.types, "types"));
+    // What the body says wins over the header
+    const policy =
+      typesPolicy(stringList(body.types, "types"), stringList(body.skipTypes, "skipTypes"), anonymizer.getDefaultPolicy()) ??
+      fromHeader;
     const store = sessionCredentials.get(id)?.store;
     const target = session(id);
     const countsByType: Record<string, number> = {};
@@ -365,12 +423,12 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     const headers = new Headers();
     if (upstream.forwardHeaders === "all") {
       request.headers.forEach((value, header) => {
-        if (!NOT_FORWARDED.has(header.toLowerCase())) headers.set(header, value);
+        if (!notForwarded(header)) headers.set(header, value);
       });
     } else {
       for (const header of upstream.forwardHeaders ?? DEFAULT_FORWARD_HEADERS) {
         const value = request.headers.get(header);
-        if (value !== null && !NOT_FORWARDED.has(header.toLowerCase())) headers.set(header, value);
+        if (value !== null && !notForwarded(header)) headers.set(header, value);
       }
     }
     // The body is read and changed on the way back, so it must come uncompressed
@@ -382,7 +440,11 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
       headers,
       signal: request.signal,
       ...(hasBody ? { body: request.body, duplex: "half" } : {}),
-      rehydra: { sessionId: id, provider: upstream.provider ?? "auto" },
+      rehydra: {
+        sessionId: id,
+        provider: upstream.provider ?? "auto",
+        policy: headerPolicy(request, anonymizer.getDefaultPolicy()),
+      },
     } as Parameters<typeof rehydraFetch>[1]);
   }
 
@@ -441,12 +503,31 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     }
     if (parts.length === 4 && action === "anonymize") {
       if (request.method !== "POST") throw new HttpError(405, "Use POST");
-      const { response, countsByType } = await anonymize(id, await readJson(request, maxBodyBytes));
+      const { response, countsByType } = await anonymize(
+        id,
+        await readJson(request, maxBodyBytes),
+        headerPolicy(request, anonymizer.getDefaultPolicy()),
+      );
       return { response: json(200, response), info: { route: "anonymize", countsByType } };
     }
     if (parts.length === 4 && action === "rehydrate") {
       if (request.method !== "POST") throw new HttpError(405, "Use POST");
       return { response: json(200, await rehydrate(id, await readJson(request, maxBodyBytes))), info: { route: "rehydrate" } };
+    }
+    if (parts.length === 4 && action === "stats") {
+      if (request.method !== "GET") throw new HttpError(405, "Use GET");
+      const values = await session(id).valueCounts();
+      const total = Object.values(values).reduce((sum, count) => sum + count, 0);
+      return { response: json(200, { values, total }), info: { route: "stats" } };
+    }
+    if (parts.length === 4 && action === "forget") {
+      if (request.method !== "POST") throw new HttpError(405, "Use POST");
+      const body = await readJson(request, maxBodyBytes);
+      const values = stringList(body.values, "values");
+      if (values === undefined || values.length === 0) throw new HttpError(400, "values must be a non-empty array of strings");
+      if (body.contains !== undefined && typeof body.contains !== "boolean") throw new HttpError(400, "contains must be a boolean");
+      const forgotten = await session(id).forget(values, { contains: body.contains === true });
+      return { response: json(200, { forgotten }), info: { route: "forget" } };
     }
     if (parts.length === 5 && action === "credentials") {
       if (request.method !== "PUT") throw new HttpError(405, "Use PUT");
