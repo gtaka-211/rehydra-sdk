@@ -20,6 +20,7 @@ import { buildPIISystemInstruction, buildCredentialInstruction } from "./system-
 import { buildTagPrefix } from "../utils/regex.js";
 import { accumulateToolStream, readToolResponse, toolResultStream } from "./tool-loop-stream.js";
 import { DEFAULT_TAG_FORMAT } from "../types/index.js";
+import type { RehydraFetch, RehydraFetchInit } from "./types.js";
 
 /** Headers to strip from proxied responses — the body is decompressed and may be modified. */
 const STRIP_RESPONSE_HEADERS = ["content-encoding", "content-length"];
@@ -101,7 +102,7 @@ function errorResponse(status: number, message: string): Response {
  */
 export function createRehydraFetch(
   config: RehydraFetchConfig,
-): typeof globalThis.fetch {
+): RehydraFetch {
   if (config.maxToolRounds !== undefined &&
     (!Number.isSafeInteger(config.maxToolRounds) || config.maxToolRounds < 0)) {
     throw new Error("maxToolRounds must be a nonnegative safe integer");
@@ -132,9 +133,9 @@ export function createRehydraFetch(
     }
   }
 
-  return async (
+  const rehydraFetch = async (
     input: RequestInfo | URL,
-    init?: RequestInit,
+    init?: RehydraFetchInit,
   ): Promise<Response> => {
     try {
       await ensureInitialized();
@@ -161,7 +162,7 @@ export function createRehydraFetch(
     const provider = detectProvider(
       request.url,
       request.headers,
-      config.provider,
+      init?.rehydra?.provider ?? config.provider,
     );
 
     // Parse request body
@@ -173,7 +174,7 @@ export function createRehydraFetch(
     }
 
     // Get session ID for PII map persistence
-    const sessionId = await getSessionId(request);
+    const sessionId = init?.rehydra?.sessionId ?? (await getSessionId(request));
 
     // Create a session for this request
     const session = new AnonymizerSessionImpl(
@@ -322,6 +323,8 @@ export function createRehydraFetch(
       return errorResponse(500, msg);
     }
   };
+
+  return Object.assign(rehydraFetch, { anonymizer });
 }
 
 /** Buffer and validate the first stream before allowing any tool side effects. */
