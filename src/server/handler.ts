@@ -304,7 +304,10 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
         value = masked.text;
         addCounts(countsByType, masked.countsByType);
       }
-      const result = await target.anonymize(value, locale, policy);
+      // The anonymizer is the proxy routes' too, which mask placeholders
+      // already in a request. Here the text can hold the session's own
+      // credential placeholders, just put in by the store above.
+      const result = await target.anonymize(value, locale, { ...policy, maskExistingTags: false });
       addCounts(countsByType, result.stats.countsByType);
       return result.anonymizedText;
     };
