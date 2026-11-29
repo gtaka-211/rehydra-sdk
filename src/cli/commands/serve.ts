@@ -150,8 +150,13 @@ export async function serveCommand(options: ParsedOptions): Promise<number> {
   const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async (): Promise<void> => {
       try {
-        await writeResponse(res, await server.handle(incomingMessageToRequest(req, "127.0.0.1", port)));
+        await writeResponse(res, await server.handle(incomingMessageToRequest(req, "127.0.0.1", port, res)));
       } catch {
+        // Nobody is left to answer when the client hung up
+        if (res.destroyed || res.headersSent) {
+          res.end();
+          return;
+        }
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: { message: "Internal error" } }));
       }
