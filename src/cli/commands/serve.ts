@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
+import { setFlagsFromString } from "node:v8";
 import {
   type NERConfig,
   ConfigKeyProvider,
@@ -84,6 +85,10 @@ function formatCredentialLog(event: CredentialUseEvent): string {
  * boundary. Listens on loopback or a Unix socket and requires a bearer token.
  */
 export async function serveCommand(options: ParsedOptions): Promise<number> {
+  // Policies' rules run on V8's linear-time regexp engine (RegExp's `l`
+  // flag), which no pattern can make slow. It must be on before the first
+  // rule is compiled.
+  setFlagsFromString("--enable-experimental-regexp-engine");
   const port = parseInt(options.port ?? "8788", 10);
   if (options.socket === undefined && (isNaN(port) || port < 1 || port > 65535)) {
     throw new CLIError(`Invalid port: ${options.port}`);
@@ -147,7 +152,9 @@ export async function serveCommand(options: ParsedOptions): Promise<number> {
     throw new CLIError(`Could not start: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const httpServer = createServer((req: IncomingMessage, res: ServerResponse) => {
+  // A policy can carry an org's rules and dictionaries in its header, which
+  // Node otherwise caps at 16 KiB with every other header.
+  const httpServer = createServer({ maxHeaderSize: 256 * 1024 }, (req: IncomingMessage, res: ServerResponse) => {
     void (async (): Promise<void> => {
       try {
         await writeResponse(res, await server.handle(incomingMessageToRequest(req, "127.0.0.1", port, res)));

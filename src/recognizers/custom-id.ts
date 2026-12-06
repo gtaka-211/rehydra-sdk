@@ -34,6 +34,8 @@ export function createCustomIdRecognizer(patterns: CustomIdPattern[]): Recognize
           if (match.index === undefined) continue;
 
           const idText = match[0];
+          // A pattern that can match empty text finds nothing to hide there.
+          if (idText === '') continue;
           const key = `${match.index}:${match.index + idText.length}`;
 
           if (seen.has(key)) continue;

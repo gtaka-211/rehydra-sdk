@@ -13,7 +13,7 @@ import { CredentialStore, type CredentialConfig, type CredentialUseEvent } from 
 import type { KeyProvider } from "../crypto/index.js";
 import { AnonymizerSessionImpl } from "../storage/session-base.js";
 import type { PIIStorageProvider } from "../storage/types.js";
-import { DEFAULT_TAG_FORMAT, NER_PII_TYPES, PIIType, type AnonymizationPolicy } from "../types/index.js";
+import { DEFAULT_TAG_FORMAT, NER_PII_TYPES, PIIType, type AnonymizationPolicy, type CustomIdPattern } from "../types/index.js";
 import { buildPIISystemInstruction } from "../proxy/system-instruction.js";
 import { createRehydraFetch } from "../proxy/rehydra-fetch.js";
 import { DEFAULT_FORWARD_HEADERS } from "../proxy/rehydra-proxy.js";
@@ -235,7 +235,178 @@ function typesPolicy(
   return undefined;
 }
 
-/** The policy a request names in its `X-Rehydra-Policy` header: `{"types": […]}` or `{"skipTypes": […]}`. */
+/** Limits on what one policy may carry: it is read for every request. */
+export const POLICY_LIMITS = {
+  rules: 100,
+  patternLength: 4_096,
+  nameLength: 100,
+  dictionaries: 50,
+  terms: 5_000,
+  termLength: 200,
+  allowTerms: 1_000,
+};
+
+/** Whether this process runs V8's linear-time regexp engine, RegExp's `l` flag. */
+export function linearRegExpAvailable(): boolean {
+  try {
+    new RegExp("a", "l");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function policyObjects(value: unknown, key: string, limit: number): Record<string, unknown>[] {
+  if (!Array.isArray(value) || !value.every((item) => item !== null && typeof item === "object" && !Array.isArray(item))) {
+    throw new HttpError(400, `${key} must be an array of objects`);
+  }
+  if (value.length > limit) throw new HttpError(400, `At most ${limit} ${key}`);
+  return value as Record<string, unknown>[];
+}
+
+function policyName(item: Record<string, unknown>, key: string, index: number): string {
+  const name = item.name;
+  if (name === undefined) return `${key} ${index + 1}`;
+  if (typeof name !== "string" || name === "" || name.length > POLICY_LIMITS.nameLength) {
+    throw new HttpError(400, `${key} ${index + 1}: name must be a string of 1 to ${POLICY_LIMITS.nameLength} characters`);
+  }
+  return name;
+}
+
+function policyType(item: Record<string, unknown>, name: string): PIIType {
+  if (typeof item.type !== "string") throw new HttpError(400, `${name}: type must be a string`);
+  return knownTypes([item.type])[0]!;
+}
+
+/**
+ * Rules are regular expressions an org's admins write. They run on the linear
+ * engine only, so no pattern can take longer than linear time on any text;
+ * one the engine can't run (backreferences, lookarounds, the `i` and `u`
+ * flags, large counted repetitions) is refused, naming the rule.
+ */
+function compileRules(value: unknown): CustomIdPattern[] {
+  const rules = policyObjects(value, "rules", POLICY_LIMITS.rules);
+  if (rules.length > 0 && !linearRegExpAvailable()) {
+    throw new HttpError(501, "Rules need V8's linear regexp engine (--enable-experimental-regexp-engine), which this process doesn't run");
+  }
+  return rules.map((rule, index) => {
+    const name = policyName(rule, "rule", index);
+    const type = policyType(rule, name);
+    const source = rule.pattern;
+    if (typeof source !== "string" || source === "" || source.length > POLICY_LIMITS.patternLength) {
+      throw new HttpError(400, `${name}: pattern must be a string of 1 to ${POLICY_LIMITS.patternLength} characters`);
+    }
+    let pattern: RegExp;
+    try {
+      pattern = new RegExp(source, "gl");
+    } catch (error) {
+      throw new HttpError(400, `${name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (new RegExp(source, "l").test("")) throw new HttpError(400, `${name}: the pattern matches empty text`);
+    return { name, pattern, type };
+  });
+}
+
+const SYNTAX = /[\\^$.*+?()[\]{}|/]/g;
+const WORD = /^[\p{L}\p{M}\p{N}_]$/u;
+const NOT_WORD_BEFORE = "(?<![\\p{L}\\p{M}\\p{N}_])";
+const NOT_WORD_AFTER = "(?![\\p{L}\\p{M}\\p{N}_])";
+
+/**
+ * A dictionary is a list of terms of one type, matched as they are written
+ * except for case, and only as whole words where a term starts or ends with a
+ * letter or digit. The expression is built here from escaped literals, so it
+ * runs on the ordinary engine (which knows Unicode case and letters) without
+ * any repetition an admin could write.
+ */
+function compileDictionaries(value: unknown): CustomIdPattern[] {
+  const dictionaries = policyObjects(value, "dictionaries", POLICY_LIMITS.dictionaries);
+  let total = 0;
+  const patterns: CustomIdPattern[] = [];
+  dictionaries.forEach((dictionary, index) => {
+    const name = policyName(dictionary, "dictionary", index);
+    const type = policyType(dictionary, name);
+    const given = stringList(dictionary.terms, `${name}: terms`) ?? [];
+    const terms = [...new Set(given.map((term) => term.trim()).filter((term) => term !== ""))];
+    for (const term of terms) {
+      if (term.length > POLICY_LIMITS.termLength) {
+        throw new HttpError(400, `${name}: terms are at most ${POLICY_LIMITS.termLength} characters`);
+      }
+    }
+    total += terms.length;
+    if (total > POLICY_LIMITS.terms) throw new HttpError(400, `At most ${POLICY_LIMITS.terms} terms in all dictionaries`);
+    if (terms.length === 0) return;
+    // Longest first: the alternation takes the first that matches.
+    terms.sort((a, b) => b.length - a.length);
+    const alternatives = terms.map((term) => {
+      const chars = [...term];
+      const before = WORD.test(chars[0]!) ? NOT_WORD_BEFORE : "";
+      const after = WORD.test(chars[chars.length - 1]!) ? NOT_WORD_AFTER : "";
+      return before + term.replace(SYNTAX, "\\$&") + after;
+    });
+    patterns.push({ name, pattern: new RegExp(`(?:${alternatives.join("|")})`, "giu"), type });
+  });
+  return patterns;
+}
+
+/** Compiled rules and dictionaries by what was sent: the same policy comes with every request of an org. */
+const compiled = new Map<string, CustomIdPattern[]>();
+const COMPILED_KEPT = 64;
+
+function compilePatterns(rules: unknown, dictionaries: unknown): CustomIdPattern[] {
+  const key = JSON.stringify([rules ?? null, dictionaries ?? null]);
+  const known = compiled.get(key);
+  if (known !== undefined) return known;
+  const patterns = [
+    ...(rules === undefined ? [] : compileRules(rules)),
+    ...(dictionaries === undefined ? [] : compileDictionaries(dictionaries)),
+  ];
+  if (compiled.size >= COMPILED_KEPT) compiled.delete(compiled.keys().next().value!);
+  compiled.set(key, patterns);
+  return patterns;
+}
+
+const POLICY_KEYS = new Set(["types", "skipTypes", "rules", "dictionaries", "allowTerms"]);
+
+/**
+ * The policy an object names: `types` or `skipTypes`, plus an org's own
+ * `rules` (`[{name, pattern, type}]`), `dictionaries` (`[{name, type,
+ * terms}]`) and `allowTerms` (values never hidden, compared whole and
+ * regardless of case). Undefined when it names none of them.
+ */
+function requestPolicy(
+  body: Record<string, unknown>,
+  defaults: AnonymizationPolicy,
+): Partial<AnonymizationPolicy> | undefined {
+  if (![...POLICY_KEYS].some((key) => body[key] !== undefined)) return undefined;
+  const policy: Partial<AnonymizationPolicy> =
+    typesPolicy(stringList(body.types, "types"), stringList(body.skipTypes, "skipTypes"), defaults) ?? {};
+  if (body.rules !== undefined || body.dictionaries !== undefined) {
+    const patterns = compilePatterns(body.rules, body.dictionaries);
+    // A rule's type is found by these patterns even where the server finds
+    // it only by name detection (people, organizations, places), unless the
+    // policy leaves the type out altogether.
+    const enabled = policy.enabledTypes ?? defaults.enabledTypes;
+    const regex = new Set(policy.regexEnabledTypes ?? defaults.regexEnabledTypes);
+    for (const { type } of patterns) if (enabled.has(type)) regex.add(type);
+    policy.regexEnabledTypes = regex;
+    policy.customIdPatterns = [...defaults.customIdPatterns, ...patterns];
+  }
+  if (body.allowTerms !== undefined) {
+    const terms = stringList(body.allowTerms, "allowTerms")!;
+    if (terms.length > POLICY_LIMITS.allowTerms) throw new HttpError(400, `At most ${POLICY_LIMITS.allowTerms} allowTerms`);
+    if (terms.some((term) => term.length > POLICY_LIMITS.termLength)) {
+      throw new HttpError(400, `allowTerms are at most ${POLICY_LIMITS.termLength} characters`);
+    }
+    policy.allowlistTerms = new Set([
+      ...defaults.allowlistTerms,
+      ...terms.map((term) => term.toLowerCase().trim()).filter((term) => term !== ""),
+    ]);
+  }
+  return policy;
+}
+
+/** The policy a request names in its `X-Rehydra-Policy` header (see requestPolicy). */
 function headerPolicy(request: Request, defaults: AnonymizationPolicy): Partial<AnonymizationPolicy> | undefined {
   const header = request.headers.get(POLICY_HEADER);
   if (header === null) return undefined;
@@ -249,7 +420,11 @@ function headerPolicy(request: Request, defaults: AnonymizationPolicy): Partial<
     throw new HttpError(400, "X-Rehydra-Policy must be a JSON object");
   }
   const body = value as Record<string, unknown>;
-  return typesPolicy(stringList(body.types, "types"), stringList(body.skipTypes, "skipTypes"), defaults);
+  // A key this server doesn't know is refused, never ignored: a policy that
+  // asks for more hidden than it gets must not pass quietly.
+  const unknown = Object.keys(body).filter((key) => !POLICY_KEYS.has(key));
+  if (unknown.length > 0) throw new HttpError(400, `X-Rehydra-Policy: unknown keys ${unknown.join(", ")}`);
+  return requestPolicy(body, defaults);
 }
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {
@@ -349,9 +524,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     const input = payload(body);
     const locale = optionalString(body, "locale") ?? config.locale;
     // What the body says wins over the header
-    const policy =
-      typesPolicy(stringList(body.types, "types"), stringList(body.skipTypes, "skipTypes"), anonymizer.getDefaultPolicy()) ??
-      fromHeader;
+    const policy = requestPolicy(body, anonymizer.getDefaultPolicy()) ?? fromHeader;
     const store = sessionCredentials.get(id)?.store;
     const target = session(id);
     const countsByType: Record<string, number> = {};

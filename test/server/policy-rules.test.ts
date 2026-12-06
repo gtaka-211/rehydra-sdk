@@ -1,0 +1,148 @@
+import { setFlagsFromString } from "node:v8";
+import { describe, it, expect, beforeAll } from "vitest";
+import { createRehydraServer, type RehydraServer } from "../../src/server/index.js";
+import { POLICY_LIMITS, linearRegExpAvailable } from "../../src/server/handler.js";
+import { InMemoryKeyProvider } from "../../src/crypto/index.js";
+import { InMemoryPIIStorageProvider } from "../../src/storage/in-memory.js";
+
+const TOKEN = "test-token-0123456789abcdef";
+let server: RehydraServer;
+
+beforeAll(async () => {
+  setFlagsFromString("--enable-experimental-regexp-engine");
+  server = createRehydraServer({
+    token: TOKEN,
+    keyProvider: new InMemoryKeyProvider(),
+    piiStorageProvider: new InMemoryPIIStorageProvider(),
+    anonymizer: { ner: { mode: "disabled" } },
+  });
+  await server.initialize();
+});
+
+let n = 0;
+async function anonymize(text: string, policy: Record<string, unknown>, where: "header" | "body" = "header"): Promise<Response> {
+  return server.handle(
+    new Request(`http://rehydra/v1/sessions/rules-${++n}/anonymize`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        "Content-Type": "application/json",
+        ...(where === "header" ? { "X-Rehydra-Policy": JSON.stringify(policy) } : {}),
+      },
+      body: JSON.stringify(where === "body" ? { text, ...policy } : { text }),
+    }),
+  );
+}
+
+async function masked(text: string, policy: Record<string, unknown>, where: "header" | "body" = "header"): Promise<string> {
+  const response = await anonymize(text, policy, where);
+  const body = (await response.json()) as any;
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  return body.text;
+}
+
+async function refusal(text: string, policy: Record<string, unknown>): Promise<{ status: number; message: string }> {
+  const response = await anonymize(text, policy);
+  return { status: response.status, message: ((await response.json()) as any).error?.message ?? "" };
+}
+
+describe("server mode: an org's own rules", () => {
+  it("runs on the linear engine", () => {
+    expect(linearRegExpAvailable()).toBe(true);
+  });
+
+  it("hides what a rule finds, as the rule's type", async () => {
+    const text = await masked("Akte MV-2024-00017 liegt vor", {
+      rules: [{ name: "Aktenzeichen", pattern: "MV-[0-9]{4}-[0-9]{5}", type: "CASE_ID" }],
+    });
+    expect(text).toBe('Akte <PII type="CASE_ID" id="1"/> liegt vor');
+  });
+
+  it("finds a type the server otherwise leaves to name detection", async () => {
+    // Name detection is off here: only the rule can find the person.
+    const text = await masked("Gutachter Dr. Quenstedt kommt", {
+      rules: [{ name: "Gutachter", pattern: "Dr\\. Quenstedt", type: "PERSON" }],
+    });
+    expect(text).toBe('Gutachter <PII type="PERSON" id="1"/> kommt');
+  });
+
+  it("finds nothing for a type the policy skips", async () => {
+    const text = await masked("Akte MV-2024-00017", {
+      skipTypes: ["CASE_ID"],
+      rules: [{ name: "Aktenzeichen", pattern: "MV-[0-9]{4}-[0-9]{5}", type: "CASE_ID" }],
+    });
+    expect(text).toBe("Akte MV-2024-00017");
+  });
+
+  it("takes rules from the body too", async () => {
+    const text = await masked(
+      "Akte MV-2024-00017",
+      { rules: [{ name: "Aktenzeichen", pattern: "MV-[0-9]{4}-[0-9]{5}", type: "CASE_ID" }] },
+      "body",
+    );
+    expect(text).toContain('type="CASE_ID"');
+  });
+
+  it("refuses what the linear engine can't run, naming the rule", async () => {
+    for (const pattern of ["(a)\\1", "(?=a)b", "(?<!a)b", "(a+)+{1,100}"]) {
+      const { status, message } = await refusal("x", { rules: [{ name: "Kaputt", pattern, type: "CASE_ID" }] });
+      expect(status, pattern).toBe(400);
+      expect(message, pattern).toContain("Kaputt");
+    }
+  });
+
+  it("runs a pattern that backtracks badly in linear time", async () => {
+    const started = Date.now();
+    const text = await masked("a".repeat(30_000) + "!", {
+      rules: [{ name: "Langsam", pattern: "(a|a)*b", type: "CASE_ID" }],
+    });
+    expect(text.endsWith("!")).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("refuses a pattern that matches empty text", async () => {
+    const { status, message } = await refusal("x", { rules: [{ name: "Leer", pattern: "a*", type: "CASE_ID" }] });
+    expect(status).toBe(400);
+    expect(message).toContain("Leer");
+  });
+
+  it("refuses unknown types, unknown keys and too many rules", async () => {
+    expect((await refusal("x", { rules: [{ name: "r", pattern: "x", type: "NOPE" }] })).status).toBe(400);
+    expect((await refusal("x", { rulez: [] })).status).toBe(400);
+    const many = Array.from({ length: POLICY_LIMITS.rules + 1 }, (_, i) => ({ pattern: `x${i}`, type: "CASE_ID" }));
+    expect((await refusal("x", { rules: many })).status).toBe(400);
+  });
+});
+
+describe("server mode: dictionaries", () => {
+  const clients = { name: "Mandanten", type: "ORG", terms: ["Hofbräu Werke", "Quax", "C++ Gilde"] };
+
+  it("hides each term regardless of case, as whole words", async () => {
+    const text = await masked("hofbräu werke und QUAX, nicht Quaxi, und die C++ Gilde.", { dictionaries: [clients] });
+    expect(text).toBe(
+      '<PII type="ORG" id="1"/> und <PII type="ORG" id="2"/>, nicht Quaxi, und die <PII type="ORG" id="3"/>.',
+    );
+  });
+
+  it("matches terms literally, never as patterns", async () => {
+    const text = await masked("a.b und axb", { dictionaries: [{ type: "CUSTOMER_ID", terms: ["a.b"] }] });
+    expect(text).toBe('<PII type="CUSTOMER_ID" id="1"/> und axb');
+  });
+
+  it("caps the terms", async () => {
+    const terms = Array.from({ length: POLICY_LIMITS.terms + 1 }, (_, i) => `t${i}`);
+    expect((await refusal("x", { dictionaries: [{ type: "ORG", terms }] })).status).toBe(400);
+  });
+});
+
+describe("server mode: allowed terms", () => {
+  it("leaves a value it names as it is, whole and regardless of case", async () => {
+    const text = await masked("info@zwrm.eu und anna@example.com", { allowTerms: ["INFO@zwrm.eu"] });
+    expect(text).toBe('info@zwrm.eu und <PII type="EMAIL" id="1"/>');
+  });
+
+  it("leaves what a dictionary would hide", async () => {
+    const text = await masked("Quax", { dictionaries: [{ type: "ORG", terms: ["Quax"] }], allowTerms: ["quax"] });
+    expect(text).toBe("Quax");
+  });
+});
