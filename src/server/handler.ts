@@ -430,7 +430,7 @@ function headerPolicy(
   // A header's bytes are read as Latin-1, so UTF-8 in it arrives as other
   // characters ("Müller" as "MÃ¼ller") and a term in it would never match.
   // JSON's \u escapes say any character in ASCII.
-  if (/[^\x00-\x7f]/.test(header)) {
+  if (/[^\t -~]/.test(header)) {
     throw new HttpError(400, "X-Rehydra-Policy must be ASCII: write other characters as \\u escapes");
   }
   let value: unknown;
