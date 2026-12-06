@@ -18,6 +18,7 @@ import { buildPIISystemInstruction } from "../proxy/system-instruction.js";
 import { createRehydraFetch } from "../proxy/rehydra-fetch.js";
 import { DEFAULT_FORWARD_HEADERS } from "../proxy/rehydra-proxy.js";
 import { walkJson } from "../utils/json-walk.js";
+import { PatternBudgetError } from "../recognizers/custom-id.js";
 
 /** A model provider the server forwards a session's requests to. */
 export interface ProxyUpstream {
@@ -66,6 +67,13 @@ export interface RehydraServerConfig {
   redactTools?: string[];
   /** Largest accepted request body in bytes (default: 8 MiB). */
   maxBodyBytes?: number;
+  /**
+   * Milliseconds a request's own rules and dictionaries may take in all its
+   * texts (default: 5000). Past that it is refused with a 422 naming the
+   * rule that ran out, since one org's patterns would otherwise hold up
+   * every request behind them.
+   */
+  rulesBudgetMs?: number;
   /** Called after each request. Carries types and counts, never values. */
   onRequest?: (info: ServerRequestInfo) => void;
 }
@@ -249,6 +257,7 @@ export const POLICY_LIMITS = {
 /** Whether this process runs V8's linear-time regexp engine, RegExp's `l` flag. */
 export function linearRegExpAvailable(): boolean {
   try {
+    // eslint-disable-next-line no-invalid-regexp -- `l` is V8's linear engine, which serve turns on
     new RegExp("a", "l");
     return true;
   } catch {
@@ -298,10 +307,12 @@ function compileRules(value: unknown): CustomIdPattern[] {
     }
     let pattern: RegExp;
     try {
+      // eslint-disable-next-line no-invalid-regexp -- `l` is V8's linear engine, which serve turns on
       pattern = new RegExp(source, "gl");
     } catch (error) {
       throw new HttpError(400, `${name}: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // eslint-disable-next-line no-invalid-regexp -- `l` is V8's linear engine, which serve turns on
     if (new RegExp(source, "l").test("")) throw new HttpError(400, `${name}: the pattern matches empty text`);
     return { name, pattern, type };
   });
@@ -377,6 +388,7 @@ const POLICY_KEYS = new Set(["types", "skipTypes", "rules", "dictionaries", "all
 function requestPolicy(
   body: Record<string, unknown>,
   defaults: AnonymizationPolicy,
+  rulesBudgetMs: number,
 ): Partial<AnonymizationPolicy> | undefined {
   if (![...POLICY_KEYS].some((key) => body[key] !== undefined)) return undefined;
   const policy: Partial<AnonymizationPolicy> =
@@ -391,6 +403,7 @@ function requestPolicy(
     for (const { type } of patterns) if (enabled.has(type)) regex.add(type);
     policy.regexEnabledTypes = regex;
     policy.customIdPatterns = [...defaults.customIdPatterns, ...patterns];
+    policy.customIdBudget = { remainingMs: rulesBudgetMs, totalMs: rulesBudgetMs };
   }
   if (body.allowTerms !== undefined) {
     const terms = stringList(body.allowTerms, "allowTerms")!;
@@ -407,9 +420,19 @@ function requestPolicy(
 }
 
 /** The policy a request names in its `X-Rehydra-Policy` header (see requestPolicy). */
-function headerPolicy(request: Request, defaults: AnonymizationPolicy): Partial<AnonymizationPolicy> | undefined {
+function headerPolicy(
+  request: Request,
+  defaults: AnonymizationPolicy,
+  rulesBudgetMs: number,
+): Partial<AnonymizationPolicy> | undefined {
   const header = request.headers.get(POLICY_HEADER);
   if (header === null) return undefined;
+  // A header's bytes are read as Latin-1, so UTF-8 in it arrives as other
+  // characters ("Müller" as "MÃ¼ller") and a term in it would never match.
+  // JSON's \u escapes say any character in ASCII.
+  if (/[^\x00-\x7f]/.test(header)) {
+    throw new HttpError(400, "X-Rehydra-Policy must be ASCII: write other characters as \\u escapes");
+  }
   let value: unknown;
   try {
     value = JSON.parse(header);
@@ -424,7 +447,7 @@ function headerPolicy(request: Request, defaults: AnonymizationPolicy): Partial<
   // asks for more hidden than it gets must not pass quietly.
   const unknown = Object.keys(body).filter((key) => !POLICY_KEYS.has(key));
   if (unknown.length > 0) throw new HttpError(400, `X-Rehydra-Policy: unknown keys ${unknown.join(", ")}`);
-  return requestPolicy(body, defaults);
+  return requestPolicy(body, defaults, rulesBudgetMs);
 }
 
 function addCounts(target: Record<string, number>, counts: Record<string, number>): void {
@@ -453,6 +476,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     throw new Error("Server token must be at least 16 characters");
   }
   const maxBodyBytes = config.maxBodyBytes ?? 8 * 1024 * 1024;
+  const rulesBudgetMs = config.rulesBudgetMs ?? 5000;
   const tagFormat = config.anonymizer?.tagFormat ?? DEFAULT_TAG_FORMAT;
   const redactTools = (config.redactTools ?? []).map(toolPattern);
   const onCredentialUse = config.anonymizer?.onCredentialUse;
@@ -524,7 +548,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
     const input = payload(body);
     const locale = optionalString(body, "locale") ?? config.locale;
     // What the body says wins over the header
-    const policy = requestPolicy(body, anonymizer.getDefaultPolicy()) ?? fromHeader;
+    const policy = requestPolicy(body, anonymizer.getDefaultPolicy(), rulesBudgetMs) ?? fromHeader;
     const store = sessionCredentials.get(id)?.store;
     const target = session(id);
     const countsByType: Record<string, number> = {};
@@ -616,7 +640,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
       rehydra: {
         sessionId: id,
         provider: upstream.provider ?? "auto",
-        policy: headerPolicy(request, anonymizer.getDefaultPolicy()),
+        policy: headerPolicy(request, anonymizer.getDefaultPolicy(), rulesBudgetMs),
       },
     } as Parameters<typeof rehydraFetch>[1]);
   }
@@ -679,7 +703,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
       const { response, countsByType } = await anonymize(
         id,
         await readJson(request, maxBodyBytes),
-        headerPolicy(request, anonymizer.getDefaultPolicy()),
+        headerPolicy(request, anonymizer.getDefaultPolicy(), rulesBudgetMs),
       );
       return { response: json(200, response), info: { route: "anonymize", countsByType } };
     }
@@ -723,7 +747,7 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
       try {
         ({ response, info } = await route(request));
       } catch (error) {
-        const status = error instanceof HttpError ? error.status : 500;
+        const status = error instanceof HttpError ? error.status : error instanceof PatternBudgetError ? 422 : 500;
         const message = error instanceof Error ? error.message : "Internal error";
         response = json(status, { error: { message } });
       }

@@ -136,7 +136,7 @@ export class RecognizerRegistry {
     // Patterns from the policy run per call, under the same rules.
     const customIdPatterns = policy.customIdPatterns ?? [];
     if (customIdPatterns.length > 0) {
-      for (const match of createCustomIdRecognizer(customIdPatterns).find(text)) {
+      for (const match of createCustomIdRecognizer(customIdPatterns, policy.customIdBudget).find(text)) {
         if (isRegexMatchEnabled(match, policy)) matches.push(match);
       }
     }

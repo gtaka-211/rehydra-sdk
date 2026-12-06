@@ -112,6 +112,7 @@ function mergePolicyWithBase(
     typePriority: partial.typePriority ?? base.typePriority,
     confidenceThresholds,
     customIdPatterns: partial.customIdPatterns ?? base.customIdPatterns,
+    customIdBudget: partial.customIdBudget ?? base.customIdBudget,
     allowlistTerms: partial.allowlistTerms ?? base.allowlistTerms,
     denylistPatterns: partial.denylistPatterns ?? base.denylistPatterns,
     reuseIdsForRepeatedPII:

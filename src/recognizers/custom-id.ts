@@ -4,15 +4,28 @@
  * (Case IDs, Customer IDs, File References, etc.)
  */
 
-import { PIIType, SpanMatch, DetectionSource, CustomIdPattern } from '../types/index.js';
+import { PIIType, SpanMatch, DetectionSource, CustomIdPattern, PatternBudget } from '../types/index.js';
 import type { Recognizer } from './base.js';
+
+/**
+ * Matching ran out of the time its request had (PatternBudget). Each search
+ * is linear on the linear engine, but a pattern that finds many short
+ * matches after scanning far (x(.*b)? on a long line) searches again from
+ * each, and a server reads every request in one thread.
+ */
+export class PatternBudgetError extends Error {
+  constructor(readonly pattern: string, readonly totalMs: number) {
+    super(`${pattern}: the patterns took more than ${totalMs / 1000} s on this text`);
+    this.name = 'PatternBudgetError';
+  }
+}
 
 /**
  * Creates a custom ID recognizer from patterns defined in policy.
  * It registers under its first pattern's type; each match keeps its
  * pattern's type, and the registry checks that type against the policy.
  */
-export function createCustomIdRecognizer(patterns: CustomIdPattern[]): Recognizer {
+export function createCustomIdRecognizer(patterns: CustomIdPattern[], budget?: PatternBudget): Recognizer {
   return {
     type: patterns[0]?.type ?? PIIType.CASE_ID,
     name: 'Custom ID',
@@ -21,9 +34,19 @@ export function createCustomIdRecognizer(patterns: CustomIdPattern[]): Recognize
     find(text: string): SpanMatch[] {
       const matches: SpanMatch[] = [];
       const seen = new Set<string>();
+      const started = performance.now();
+      // Checked before each search, so one search past the end is the most
+      // it overruns by.
+      const check = (name: string): void => {
+        if (budget !== undefined && performance.now() - started > budget.remainingMs) {
+          budget.remainingMs = 0;
+          throw new PatternBudgetError(name, budget.totalMs);
+        }
+      };
 
       for (const patternConfig of patterns) {
         const { pattern, type, validate } = patternConfig;
+        check(patternConfig.name);
 
         // Ensure pattern has global flag
         const globalPattern = pattern.global
@@ -31,6 +54,7 @@ export function createCustomIdRecognizer(patterns: CustomIdPattern[]): Recognize
           : new RegExp(pattern.source, pattern.flags + 'g');
 
         for (const match of text.matchAll(globalPattern)) {
+          check(patternConfig.name);
           if (match.index === undefined) continue;
 
           const idText = match[0];
@@ -57,6 +81,7 @@ export function createCustomIdRecognizer(patterns: CustomIdPattern[]): Recognize
         }
       }
 
+      if (budget !== undefined) budget.remainingMs = Math.max(0, budget.remainingMs - (performance.now() - started));
       return matches;
     },
   };

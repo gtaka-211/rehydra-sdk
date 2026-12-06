@@ -171,6 +171,14 @@ export interface SpanMatch {
 /**
  * Custom ID pattern configuration
  */
+/** What is left of the time a request's custom ID patterns may take. */
+export interface PatternBudget {
+  /** Milliseconds left. */
+  remainingMs: number;
+  /** All the request had, for the refusal. */
+  totalMs: number;
+}
+
 export interface CustomIdPattern {
   /** Pattern name for identification */
   name: string;
@@ -198,6 +206,12 @@ export interface AnonymizationPolicy {
   confidenceThresholds: Map<PIIType, number>;
   /** Custom ID patterns for domain-specific identifiers */
   customIdPatterns: CustomIdPattern[];
+  /**
+   * Time the custom ID patterns may take, shared by every text of one
+   * request; when it runs out, matching stops with a PatternBudgetError.
+   * Unset, they take what they take.
+   */
+  customIdBudget?: PatternBudget;
   /** Terms that should not be treated as PII (case-insensitive) */
   allowlistTerms: Set<string>;
   /** Terms that should always be treated as PII */
@@ -389,6 +403,7 @@ export function mergePolicy(
     confidenceThresholds,
     customIdPatterns:
       partial.customIdPatterns ?? defaultPolicy.customIdPatterns,
+    customIdBudget: partial.customIdBudget ?? defaultPolicy.customIdBudget,
     allowlistTerms: partial.allowlistTerms ?? defaultPolicy.allowlistTerms,
     denylistPatterns:
       partial.denylistPatterns ?? defaultPolicy.denylistPatterns,

@@ -20,6 +20,12 @@ beforeAll(async () => {
 });
 
 let n = 0;
+
+/** The policy as a header carries it: ASCII, the rest as \\u escapes. */
+function ascii(policy: Record<string, unknown>): string {
+  return JSON.stringify(policy).replace(/[^\x00-\x7f]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 async function anonymize(text: string, policy: Record<string, unknown>, where: "header" | "body" = "header"): Promise<Response> {
   return server.handle(
     new Request(`http://rehydra/v1/sessions/rules-${++n}/anonymize`, {
@@ -27,7 +33,7 @@ async function anonymize(text: string, policy: Record<string, unknown>, where: "
       headers: {
         Authorization: `Bearer ${TOKEN}`,
         "Content-Type": "application/json",
-        ...(where === "header" ? { "X-Rehydra-Policy": JSON.stringify(policy) } : {}),
+        ...(where === "header" ? { "X-Rehydra-Policy": ascii(policy) } : {}),
       },
       body: JSON.stringify(where === "body" ? { text, ...policy } : { text }),
     }),
@@ -144,5 +150,53 @@ describe("server mode: allowed terms", () => {
   it("leaves what a dictionary would hide", async () => {
     const text = await masked("Quax", { dictionaries: [{ type: "ORG", terms: ["Quax"] }], allowTerms: ["quax"] });
     expect(text).toBe("Quax");
+  });
+
+  it("reads terms beyond ASCII from \\u escapes, and refuses raw bytes in the header", async () => {
+    expect(await masked("Herr Müller und Frau Schröder", { dictionaries: [{ name: "Leute", type: "PERSON", terms: ["Müller", "Schröder"] }] })).toBe(
+      'Herr <PII type="PERSON" id="1"/> und Frau <PII type="PERSON" id="2"/>',
+    );
+    // What a client sending UTF-8 bytes looks like here.
+    const latin1 = Buffer.from(JSON.stringify({ allowTerms: ["Zürich"] }), "utf8").toString("latin1");
+    const raw = await server.handle(
+      new Request(`http://rehydra/v1/sessions/rules-${++n}/anonymize`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "X-Rehydra-Policy": latin1 },
+        body: JSON.stringify({ text: "Zürich" }),
+      }),
+    );
+    expect(raw.status).toBe(400);
+    expect(((await raw.json()) as any).error.message).toBe("X-Rehydra-Policy must be ASCII: write other characters as \\u escapes");
+  });
+
+  it("refuses a request whose rules run out of time, and serves the next", async () => {
+    const slow = createRehydraServer({
+      token: TOKEN,
+      keyProvider: new InMemoryKeyProvider(),
+      piiStorageProvider: new InMemoryPIIStorageProvider(),
+      anonymizer: { ner: { mode: "disabled" } },
+      rulesBudgetMs: 200,
+    });
+    await slow.initialize();
+    const call = (text: string, policy: Record<string, unknown>) =>
+      slow.handle(
+        new Request(`http://rehydra/v1/sessions/budget-${++n}/anonymize`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "X-Rehydra-Policy": ascii(policy) },
+          body: JSON.stringify({ text }),
+        }),
+      );
+    // Every x is a match of its own after a search to the end of the line.
+    const quadratic = { rules: [{ name: "Langsam", pattern: "x(?:[^\\n]*b)?", type: "CASE_ID" }] };
+    const started = performance.now();
+    const response = await call("x".repeat(40000), quadratic);
+    const body = (await response.json()) as any;
+    expect(response.status).toBe(422);
+    expect(body.error.message).toBe("Langsam: the patterns took more than 0.2 s on this text");
+    expect(performance.now() - started).toBeLessThan(2000);
+    // Each request has its own time.
+    const fine = await call("Akte MV-2024-00017 liegt vor", { rules: [{ name: "Az", pattern: "MV-[0-9]{4}-[0-9]{5}", type: "CASE_ID" }] });
+    expect(fine.status).toBe(200);
+    await slow.dispose();
   });
 });
