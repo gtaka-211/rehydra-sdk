@@ -329,6 +329,10 @@ const NOT_WORD_AFTER = "(?![\\p{L}\\p{M}\\p{N}_])";
  * letter or digit. The expression is built here from escaped literals, so it
  * runs on the ordinary engine (which knows Unicode case and letters) without
  * any repetition an admin could write.
+ *
+ * The terms are written as a tree of their shared beginnings (`termTree`):
+ * a flat alternation with a lookaround around each term tries every term at
+ * every position, which for a few thousand terms takes seconds on a long text.
  */
 function compileDictionaries(value: unknown): CustomIdPattern[] {
   const dictionaries = policyObjects(value, "dictionaries", POLICY_LIMITS.dictionaries);
@@ -347,17 +351,60 @@ function compileDictionaries(value: unknown): CustomIdPattern[] {
     total += terms.length;
     if (total > POLICY_LIMITS.terms) throw new HttpError(400, `At most ${POLICY_LIMITS.terms} terms in all dictionaries`);
     if (terms.length === 0) return;
-    // Longest first: the alternation takes the first that matches.
-    terms.sort((a, b) => b.length - a.length);
-    const alternatives = terms.map((term) => {
-      const chars = [...term];
-      const before = WORD.test(chars[0]!) ? NOT_WORD_BEFORE : "";
-      const after = WORD.test(chars[chars.length - 1]!) ? NOT_WORD_AFTER : "";
-      return before + term.replace(SYNTAX, "\\$&") + after;
-    });
-    patterns.push({ name, pattern: new RegExp(`(?:${alternatives.join("|")})`, "giu"), type });
+    patterns.push({ name, pattern: new RegExp(termTree(terms), "giu"), type });
   });
   return patterns;
+}
+
+interface TermNode {
+  char: string;
+  end: boolean;
+  next: Map<string, TermNode>;
+}
+
+/**
+ * The expression for a set of terms, as a tree of their characters: at each
+ * point the longer terms are tried before one that ends there, so the longest
+ * term that matches wins, as it would in an alternation sorted longest first.
+ * Characters that differ only in case share a branch where lower case maps
+ * them to one character, so a shorter term written in other case doesn't win
+ * over a longer one.
+ */
+function termTree(terms: readonly string[]): string {
+  const root: TermNode = { char: "", end: false, next: new Map() };
+  for (const term of terms) {
+    let node = root;
+    for (const char of term) {
+      const key = caseKey(char);
+      let next = node.next.get(key);
+      if (next === undefined) {
+        next = { char, end: false, next: new Map() };
+        node.next.set(key, next);
+      }
+      node = next;
+    }
+    node.end = true;
+  }
+  const branch = (node: TermNode): string => node.char.replace(SYNTAX, "\\$&") + rest(node);
+  const rest = (node: TermNode): string => {
+    const longer = [...node.next.values()].map(branch);
+    const ends = WORD.test(node.char) ? NOT_WORD_AFTER : "";
+    if (longer.length === 0) return ends;
+    const on = longer.length === 1 ? longer[0]! : `(?:${longer.join("|")})`;
+    return node.end ? `(?:${on}|${ends})` : on;
+  };
+  const words: string[] = [];
+  const others: string[] = [];
+  for (const node of root.next.values()) (WORD.test(node.char) ? words : others).push(branch(node));
+  const starts = [...others];
+  if (words.length > 0) starts.unshift(NOT_WORD_BEFORE + (words.length === 1 ? words[0]! : `(?:${words.join("|")})`));
+  return `(?:${starts.join("|")})`;
+}
+
+/** One character's key in the tree: its lower case when that is one character and maps back. */
+function caseKey(char: string): string {
+  const lower = char.toLowerCase();
+  return [...lower].length === 1 && char.toUpperCase().toLowerCase() === lower ? lower : char;
 }
 
 /** Compiled rules and dictionaries by what was sent: the same policy comes with every request of an org. */

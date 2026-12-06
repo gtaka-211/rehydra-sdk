@@ -135,6 +135,26 @@ describe("server mode: dictionaries", () => {
     expect(text).toBe('<PII type="CUSTOMER_ID" id="1"/> und axb');
   });
 
+  it("takes the longest term that matches, whatever case each is written in", async () => {
+    const terms = ["Ahorn", "ahorn zweig", "c/o", "Straße"];
+    const text = await masked("AHORN ZWEIG, Ahorn Zweige, xc/oy, c/o Bern, strasse", {
+      dictionaries: [{ type: "ORG", terms }],
+    });
+    expect(text).toMatch(/^<PII type="ORG" id="\d+"\/>, <PII type="ORG" id="\d+"\/> Zweige, xc\/oy, <PII type="ORG" id="\d+"\/> Bern, strasse$/);
+  });
+
+  it("checks a full word list against a long text well within the time limit", async () => {
+    const first = ["Anna", "Bernd", "Clara", "Dieter", "Eva", "Frank", "Greta", "Hans", "Ida", "Jörg"];
+    const terms = Array.from({ length: POLICY_LIMITS.terms }, (_, i) => `${first[i % 10]} Müller${i.toString(36)}`);
+    const words = "der die und ist nicht mit für Vertrag Kunde Rechnung Termin Montag bitte danke Anna Bernd Bericht".split(" ");
+    let text = "";
+    for (let i = 0; text.length < 100_000; i++) text += words[(i * 7) % words.length] + " ";
+    text += "Jörg Müller9";
+    const started = performance.now();
+    expect(await masked(text, { dictionaries: [{ type: "PERSON", terms }] })).toMatch(/<PII type="PERSON" id="\d+"\/>$/);
+    expect(performance.now() - started).toBeLessThan(4_000);
+  });
+
   it("caps the terms", async () => {
     const terms = Array.from({ length: POLICY_LIMITS.terms + 1 }, (_, i) => `t${i}`);
     expect((await refusal("x", { dictionaries: [{ type: "ORG", terms }] })).status).toBe(400);
