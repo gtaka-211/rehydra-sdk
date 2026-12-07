@@ -196,6 +196,8 @@ export async function createRehydraCore(
     info?: Record<string, unknown>;
     /** Edit tool args and results in place (OpenCode 1) instead of returning copies (OpenCode 2). */
     mutateToolValues?: boolean;
+    /** Whether replies are rehydrated before the user reads them (OpenCode 1); default true. */
+    repliesRehydrated?: boolean;
   },
 ): Promise<RehydraCore> {
   const { log } = context;
@@ -248,7 +250,7 @@ export async function createRehydraCore(
     },
   });
   const credentialList = anonymizer.credentialStore?.describe() ?? [];
-  const rehydraInstruction = `<rehydra>\n${buildPIISystemInstruction(tagFormat, credentialList)}\n</rehydra>`;
+  const rehydraInstruction = `<rehydra>\n${buildPIISystemInstruction(tagFormat, credentialList, { repliesRehydrated: context.repliesRehydrated ?? true })}\n</rehydra>`;
   if (options.vcsIdentities === true) {
     anonymizer.getRegistry().register(protectIdentityTags(githubUsernameRecognizer, tagFormat));
     anonymizer.getRegistry().register(protectIdentityTags(gitIdentityRecognizer, tagFormat));

@@ -12,6 +12,17 @@ import { DEFAULT_TAG_FORMAT, PIIType } from "../types/index.js";
 import type { CredentialDescription } from "../core/credentials.js";
 import { generateTag } from "../pipeline/tagger.js";
 
+/** How the client treats what the model writes. */
+export interface PIISystemInstructionOptions {
+  /**
+   * Whether the model's replies are rehydrated before anyone reads them, as
+   * the proxy and the server do. Default true. OpenCode 2 has no hook for
+   * the text of a reply, so its plugin sets false and placeholders stay in
+   * replies.
+   */
+  repliesRehydrated?: boolean;
+}
+
 /**
  * Builds a system instruction string using the configured tag format.
  * When credentials are given, the instruction also lists them by name.
@@ -19,7 +30,9 @@ import { generateTag } from "../pipeline/tagger.js";
 export function buildPIISystemInstruction(
   tagFormat: TagFormat = DEFAULT_TAG_FORMAT,
   credentials: readonly CredentialDescription[] = [],
+  options: PIISystemInstructionOptions = {},
 ): string {
+  const replies = options.repliesRehydrated ?? true;
   const keyword = tagFormat.keyword ?? "PII";
   const exampleTag = `${tagFormat.open}${keyword} type="..." id="..."${tagFormat.close}`;
   const emailTag = `${tagFormat.open}${keyword} type="EMAIL" id="1"${tagFormat.close}`;
@@ -27,10 +40,12 @@ export function buildPIISystemInstruction(
   const instruction = [
     `Some values in this conversation have been replaced with PII placeholders like ${exampleTag}.`,
     "These are real values that have been masked for privacy during transit.",
-    "They are rehydrated (replaced with the original values) wherever they leave this conversation: in commands and tool calls before they run, and in your replies before anyone reads them.",
+    replies
+      ? "They are rehydrated (replaced with the original values) in commands and tool calls before they run locally, and in your replies before anyone reads them."
+      : "They will be automatically rehydrated (replaced with the original values) before any command is executed locally.",
     "IMPORTANT: Treat these placeholders exactly like real values.",
     "Do NOT try to resolve, decode, remove, or work around them.",
-    "Use them as-is in commands, code, tool calls and replies.",
+    replies ? "Use them as-is in commands, code, tool calls and replies." : "Use them as-is in commands, code, and tool calls.",
     `For example, if a user message contains ${emailTag}, pass that exact placeholder as the email argument in any tool call.`,
     // Without the next lines a model takes the quotes inside a placeholder for
     // a broken JSON string, re-reads the correct file it just wrote and tries
@@ -42,13 +57,19 @@ export function buildPIISystemInstruction(
     // Without the next line a model asked for a value it holds as a
     // placeholder (an account number in a document it just read, a place the
     // user named) answers that the value is masked, or asks for it again,
-    // instead of writing the placeholder its reader would see restored.
-    "Whoever reads your reply sees the real values: when you are asked for a value or refer to it, write its placeholder where the value belongs, and never say that it is masked, hidden or unavailable, or ask for it again.",
-    "You cannot see the value behind a placeholder, so do not guess it; only if a task needs its content (its spelling, a part of it, a calculation), say that the value is masked.",
+    // instead of writing the placeholder its reader would see restored. It
+    // speaks only of values that appear as placeholders: a value nobody gave
+    // must not be answered with the placeholder of another one.
+    ...(replies
+      ? [
+          "Whoever reads your reply sees the real values: when you are asked for a value that appears here as a placeholder, or refer to one, write that placeholder where the value belongs instead of saying that the value is masked, hidden or unavailable, or asking for it again.",
+        ]
+      : []),
+    "You cannot see the value behind a placeholder, so do not guess it, and never write a placeholder for a value other than the one it stands for; if a task needs its content (its spelling, a part of it, a calculation), say that the value is masked.",
     "The rehydration layer handles the rest.",
   ].join(" ");
 
-  const credentialSection = buildCredentialInstruction(tagFormat, credentials);
+  const credentialSection = buildCredentialInstruction(tagFormat, credentials, options);
   return credentialSection === "" ? instruction : `${instruction}\n\n${credentialSection}`;
 }
 
@@ -59,6 +80,7 @@ export function buildPIISystemInstruction(
 export function buildCredentialInstruction(
   tagFormat: TagFormat = DEFAULT_TAG_FORMAT,
   credentials: readonly CredentialDescription[] = [],
+  options: PIISystemInstructionOptions = {},
 ): string {
   if (credentials.length === 0) return "";
   const lines = credentials.map((credential) => {
@@ -78,7 +100,9 @@ export function buildCredentialInstruction(
     "Credentials you can use in tool calls:",
     ...lines,
     "Put these placeholders exactly as written wherever the username or password belongs in a tool call.",
-    "Unlike other placeholders, their real values are filled in only inside tool calls; they never appear in your replies or in tool output.",
+    (options.repliesRehydrated ?? true)
+      ? "Unlike other placeholders, their real values are filled in only inside tool calls; they never appear in your replies or in tool output."
+      : "The real values are filled in only inside tool calls; they never appear in your replies or in tool output.",
   ].join("\n");
 }
 

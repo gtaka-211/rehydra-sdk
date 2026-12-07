@@ -8,7 +8,21 @@ describe("the PII system instruction", () => {
   it("says that replies are rehydrated too", () => {
     const instruction = buildPIISystemInstruction();
     expect(instruction).toContain("and in your replies before anyone reads them");
-    expect(instruction).toContain("never say that it is masked, hidden or unavailable");
+    expect(instruction).toContain("when you are asked for a value that appears here as a placeholder, or refer to one, write that placeholder");
+  });
+
+  // Told to write placeholders instead of saying a value is missing, a model
+  // asked for a value nobody gave could answer with another one's.
+  it("never lets one placeholder stand for another value", () => {
+    expect(buildPIISystemInstruction()).toContain("never write a placeholder for a value other than the one it stands for");
+  });
+
+  it("says nothing of replies where they are not rehydrated", () => {
+    const instruction = buildPIISystemInstruction(undefined, [], { repliesRehydrated: false });
+    expect(instruction).not.toContain("replies");
+    expect(instruction).toContain("before any command is executed locally");
+    const withCredential = buildPIISystemInstruction(undefined, [{ name: "github", hasUsername: false }], { repliesRehydrated: false });
+    expect(withCredential).not.toContain("Unlike other placeholders");
   });
 
   it("keeps a credential's placeholders out of what replies restore", () => {

@@ -179,6 +179,9 @@ export function createRehydraPluginV2(
         directory: ctx.location.directory,
         log,
         info: { opencode: `${ctx.app.name} ${ctx.app.version}` },
+        // No V2 hook sees the text of a reply (see the table above), so
+        // placeholders stay in replies and the model must not be told otherwise.
+        repliesRehydrated: false,
       });
 
       /**
