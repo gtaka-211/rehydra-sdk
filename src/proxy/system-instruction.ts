@@ -27,10 +27,10 @@ export function buildPIISystemInstruction(
   const instruction = [
     `Some values in this conversation have been replaced with PII placeholders like ${exampleTag}.`,
     "These are real values that have been masked for privacy during transit.",
-    "They will be automatically rehydrated (replaced with the original values) before any command is executed locally.",
+    "They are rehydrated (replaced with the original values) wherever they leave this conversation: in commands and tool calls before they run, and in your replies before anyone reads them.",
     "IMPORTANT: Treat these placeholders exactly like real values.",
     "Do NOT try to resolve, decode, remove, or work around them.",
-    "Use them as-is in commands, code, and tool calls.",
+    "Use them as-is in commands, code, tool calls and replies.",
     `For example, if a user message contains ${emailTag}, pass that exact placeholder as the email argument in any tool call.`,
     // Without the next lines a model takes the quotes inside a placeholder for
     // a broken JSON string, re-reads the correct file it just wrote and tries
@@ -39,7 +39,12 @@ export function buildPIISystemInstruction(
     "Write it unchanged wherever the value belongs, also inside a quoted string, and never escape it.",
     "What you write with placeholders is stored with the real values, correctly escaped where a tool call needs it.",
     "Do not re-read, validate or repair a file or command only because it contains placeholders.",
-    "You cannot see the value behind a placeholder, so do not guess it; if a task needs its content (its spelling, a part of it, a calculation), say that the value is masked.",
+    // Without the next line a model asked for a value it holds as a
+    // placeholder (an account number in a document it just read, a place the
+    // user named) answers that the value is masked, or asks for it again,
+    // instead of writing the placeholder its reader would see restored.
+    "Whoever reads your reply sees the real values: when you are asked for a value or refer to it, write its placeholder where the value belongs, and never say that it is masked, hidden or unavailable, or ask for it again.",
+    "You cannot see the value behind a placeholder, so do not guess it; only if a task needs its content (its spelling, a part of it, a calculation), say that the value is masked.",
     "The rehydration layer handles the rest.",
   ].join(" ");
 
@@ -73,7 +78,7 @@ export function buildCredentialInstruction(
     "Credentials you can use in tool calls:",
     ...lines,
     "Put these placeholders exactly as written wherever the username or password belongs in a tool call.",
-    "The real values are filled in only inside tool calls; they never appear in your replies or in tool output.",
+    "Unlike other placeholders, their real values are filled in only inside tool calls; they never appear in your replies or in tool output.",
   ].join("\n");
 }
 
