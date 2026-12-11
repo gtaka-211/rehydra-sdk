@@ -29,4 +29,13 @@ describe("the PII system instruction", () => {
     const instruction = buildPIISystemInstruction(undefined, [{ name: "github", hasUsername: false }]);
     expect(instruction).toContain("Unlike other placeholders, their real values are filled in only inside tool calls");
   });
+
+  // A model that takes a placeholder's gender for a fact writes "Frau" to a
+  // man whose first name is usually a woman's.
+  it("explains gender and scope only where placeholders carry them", () => {
+    expect(buildPIISystemInstruction()).not.toContain("gender");
+    const instruction = buildPIISystemInstruction(undefined, [], { semantic: true });
+    expect(instruction).toContain("a guess from the name, for grammar only");
+    expect(instruction).toContain("Copy a placeholder whole, its attributes in the same order.");
+  });
 });

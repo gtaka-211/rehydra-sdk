@@ -741,7 +741,9 @@ export function createRehydraServer(config: RehydraServerConfig): RehydraServer 
         ...(sessionCredentials.get(id)?.store.describe() ?? []),
       ];
       return {
-        response: json(200, { instruction: buildPIISystemInstruction(tagFormat, credentials) }),
+        response: json(200, {
+          instruction: buildPIISystemInstruction(tagFormat, credentials, { semantic: anonymizer.semanticMasking }),
+        }),
         info: { route: "instruction" },
       };
     }

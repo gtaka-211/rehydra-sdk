@@ -94,4 +94,18 @@ describe("maskKnownValues", () => {
 
     expect(result.texts[0]).toBe('At <PII type="ORG" id="1"/> see <PII type="URL" id="2"/> now');
   });
+
+  // With semantic masking a value's placeholder carries its gender or scope;
+  // one the known-values pass writes must look like the one anonymize wrote,
+  // or the same history reads differently from one request to the next.
+  it("gives a value the semantic attributes anonymize gives it", () => {
+    const known = map({ PERSON_1: "Anna", LOCATION_2: "Hamburg" });
+    const semanticFor = (type: string, value: string) =>
+      type === "PERSON" && value === "Anna" ? { gender: "female" as const } : type === "LOCATION" ? { scope: "city" as const } : undefined;
+
+    const result = maskKnownValues(["Anna fährt nach Hamburg"], known, undefined, semanticFor);
+
+    expect(result.texts[0]).toBe('<PII type="PERSON" gender="female" id="1"/> fährt nach <PII type="LOCATION" scope="city" id="2"/>');
+    expect(rehydrate(result.texts[0]!, known)).toBe("Anna fährt nach Hamburg");
+  });
 });

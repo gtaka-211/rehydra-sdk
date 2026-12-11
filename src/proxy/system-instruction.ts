@@ -21,6 +21,11 @@ export interface PIISystemInstructionOptions {
    * replies.
    */
   repliesRehydrated?: boolean;
+  /**
+   * Whether placeholders carry semantic attributes (a person's gender, a
+   * place's scope), which the instruction then explains. Default false.
+   */
+  semantic?: boolean;
 }
 
 /**
@@ -47,6 +52,14 @@ export function buildPIISystemInstruction(
     "Do NOT try to resolve, decode, remove, or work around them.",
     replies ? "Use them as-is in commands, code, tool calls and replies." : "Use them as-is in commands, code, and tool calls.",
     `For example, if a user message contains ${emailTag}, pass that exact placeholder as the email argument in any tool call.`,
+    // A model that takes the gender for a fact writes "Frau" to a man whose
+    // name is usually a woman's; one that reorders the attributes breaks the
+    // placeholder.
+    ...(options.semantic === true
+      ? [
+          "Some placeholders also carry a gender or scope attribute: a guess from the name, for grammar only, so a form of address or pronoun in the conversation wins over it. Copy a placeholder whole, its attributes in the same order.",
+        ]
+      : []),
     // Without the next lines a model takes the quotes inside a placeholder for
     // a broken JSON string, re-reads the correct file it just wrote and tries
     // to repair it, for many turns.

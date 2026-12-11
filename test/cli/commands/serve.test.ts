@@ -180,16 +180,19 @@ describe("serveCommand", { timeout: 20000 }, () => {
       const headers = {
         Authorization: `Bearer ${TOKEN}`,
         "Content-Type": "application/json",
-        "X-Rehydra-Policy": JSON.stringify({ dictionaries: [{ type: "PERSON", terms: ["Kristof"] }] }),
+        "X-Rehydra-Policy": JSON.stringify({ dictionaries: [{ type: "PERSON", terms: ["Kristof", "Amir Khan"] }] }),
       };
       const answer = (await (
-        await fetch(`${base}/anonymize`, { method: "POST", headers, body: JSON.stringify({ text: "Kristof called." }) })
+        await fetch(`${base}/anonymize`, { method: "POST", headers, body: JSON.stringify({ text: "Kristof called Amir Khan." }) })
       ).json()) as { text: string };
-      expect(answer.text).toBe('<PII type="PERSON" gender="male" id="1"/> called.');
+      // Titles stay in the placeholder: Amir is on the title list as well.
+      expect(answer.text).toBe('<PII type="PERSON" gender="male" id="1"/> called <PII type="PERSON" id="2"/>.');
       const restored = (await (
         await fetch(`${base}/rehydrate`, { method: "POST", headers, body: JSON.stringify({ text: answer.text, caller: "display" }) })
       ).json()) as { text: string };
-      expect(restored.text).toBe("Kristof called.");
+      expect(restored.text).toBe("Kristof called Amir Khan.");
+      const instruction = (await (await fetch(`${base}/instruction`, { headers })).json()) as { instruction: string };
+      expect(instruction.instruction).toContain("a guess from the name, for grammar only");
 
       expect(await stop()).toBe(0);
       expect(stderr).toContain("Semantic    gender and scope in placeholders");

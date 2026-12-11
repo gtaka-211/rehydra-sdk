@@ -31,63 +31,21 @@ const GENDER_CODE_MAP: Record<string, string> = {
 };
 
 /**
- * Country column positions in nam_dict.txt (0-indexed from column 30)
- * These correspond to the frequency values for each country
+ * Country columns of nam_dict.txt, counted from column 30 (0-indexed), as its
+ * header lists them. Each holds a name's frequency in that country as one
+ * hexadecimal digit, 1 (rare) to D (extremely common), or a space.
  */
 const COUNTRY_COLUMNS: Record<string, number> = {
-  gb: 0, // Great Britain
-  ie: 1, // Ireland
-  us: 2, // USA
-  it: 3, // Italy
-  mt: 4, // Malta
-  pt: 5, // Portugal
-  es: 6, // Spain
-  fr: 7, // France
-  be: 8, // Belgium
-  lu: 9, // Luxembourg
-  nl: 10, // Netherlands
-  de: 11, // Germany (East Frisia at 10, Germany at 11)
-  at: 12, // Austria
-  ch: 13, // Swiss
-  is: 14, // Iceland
-  dk: 15, // Denmark
-  no: 16, // Norway
-  se: 17, // Sweden
-  fi: 18, // Finland
-  ee: 19, // Estonia
-  lv: 20, // Latvia
-  lt: 21, // Lithuania
-  pl: 22, // Poland
-  cz: 23, // Czech Republic
-  sk: 24, // Slovakia
-  hu: 25, // Hungary
-  ro: 26, // Romania
-  bg: 27, // Bulgaria
-  hr: 28, // Croatia (Bosnian)
-  si: 29, // Slovenia
-  rs: 30, // Serbia (Albanian)
-  mk: 31, // Macedonia
-  gr: 32, // Greece
-  ru: 33, // Russia
-  by: 34, // Belarus
-  md: 35, // Moldova
-  ua: 36, // Ukraine
-  am: 37, // Armenia
-  az: 38, // Azerbaijan
-  ge: 39, // Georgia
-  kz: 40, // Kazakhstan/Uzbekistan
-  tr: 41, // Turkey
-  sa: 42, // Arabia/Persia
-  il: 43, // Israel
-  cn: 44, // China
-  in: 45, // India/Sri Lanka
-  jp: 46, // Japan
-  kr: 47, // Korea
-  vn: 48, // Vietnam
+  gb: 0, ie: 1, us: 2, it: 3, mt: 4, pt: 5, es: 6, fr: 7, be: 8, lu: 9,
+  nl: 10, frisia: 11, de: 12, at: 13, ch: 14, is: 15, dk: 16, no: 17, se: 18,
+  fi: 19, ee: 20, lv: 21, lt: 22, pl: 23, cz: 24, sk: 25, hu: 26, ro: 27,
+  bg: 28, ba: 29, hr: 30, xk: 31, mk: 32, me: 33, rs: 34, si: 35, al: 36,
+  gr: 37, ru: 38, by: 39, md: 40, ua: 41, am: 42, az: 43, ge: 44, kz: 45,
+  tr: 46, sa: 47, il: 48, cn: 49, in: 50, jp: 51, kr: 52, vn: 53, other: 54,
 };
 
-// Keep COUNTRY_COLUMNS for future locale-specific gender lookups
-void COUNTRY_COLUMNS;
+/** Where a name's gender is decided when no locale is asked for. */
+const DEFAULT_REGION = ["de", "at", "ch"];
 
 /**
  * Loaded name-gender data
@@ -452,66 +410,100 @@ export async function getSemanticDataInfo(): Promise<{
 // =============================================================================
 
 /**
- * Parses nam_dict.txt content and extracts name-gender mappings
+ * How common a line's name is in the given countries: the sum of 2^digit
+ * over their columns (the digits are logarithmic), 0 where none has one.
  */
-function parseNameDictContent(content: string): Map<string, NameEntry> {
-  const names = new Map<string, NameEntry>();
-  const lines = content.split("\n");
+function frequencyIn(line: string, columns: readonly number[]): number {
+  let weight = 0;
+  for (const column of columns) {
+    const digit = parseInt(line[30 + column] ?? " ", 16);
+    if (!isNaN(digit)) weight += 2 ** digit;
+  }
+  return weight;
+}
 
-  for (const line of lines) {
+/**
+ * The gender a name has where it is used: the one whose lines are clearly
+ * the most common (four times the next, two steps of the dictionary's
+ * scale), "neutral" when none is or unisex lines win, undefined when no line
+ * has a frequency there.
+ */
+function decideGender(weights: Map<string, number>): string | undefined {
+  const ranked = [...weights.entries()].filter(([, w]) => w > 0).sort((a, b) => b[1] - a[1]);
+  const [top, next] = ranked;
+  if (top === undefined) return undefined;
+  if (top[0] === "neutral") return "neutral";
+  if (next !== undefined && top[1] < 4 * next[1]) return "neutral";
+  return top[0];
+}
+
+/**
+ * Parses nam_dict.txt content and extracts name-gender mappings. A name has
+ * several lines when its gender differs between countries ("Jan" is female
+ * in Britain and male in Germany): its gender is the one that is most common
+ * in Germany, Austria and Switzerland, else across all countries, and
+ * localeOverrides holds where another country differs.
+ *
+ * @internal Exported for tests.
+ */
+export function parseNameDictContent(content: string): Map<string, NameEntry> {
+  const all = Object.values(COUNTRY_COLUMNS);
+  const region = DEFAULT_REGION.map((code) => COUNTRY_COLUMNS[code]!);
+  const countries = Object.entries(COUNTRY_COLUMNS);
+  // Per name and gender: weight in the default region, everywhere, and by country.
+  const weights = new Map<string, { region: Map<string, number>; all: Map<string, number>; byCountry: Map<string, Map<string, number>> }>();
+  const add = (into: Map<string, number>, gender: string, weight: number): void => {
+    into.set(gender, (into.get(gender) ?? 0) + weight);
+  };
+
+  for (const line of content.split("\n")) {
     // Skip comments and empty lines
     if (line.startsWith("#") || line.trim() === "") continue;
 
     // Skip lines with '+' in column 30 (expanded umlauts duplicates)
     if (line.length > 29 && line[29] === "+") continue;
 
-    // Parse gender code and name
     // Format: <gender_code> <name> <spaces> <frequencies>
     const match = line.match(/^(\?[MF]?|1[MF]|[MF])\s+(\S+)/);
     if (!match) continue;
-
     const [, genderCode, name] = match;
-    if (
-      genderCode === undefined ||
-      genderCode === "" ||
-      name === undefined ||
-      name === ""
-    )
-      continue;
-
+    if (genderCode === undefined || name === undefined || name === "") continue;
     const gender = GENDER_CODE_MAP[genderCode];
     if (gender === undefined) continue;
 
-    const normalizedName = name.toLowerCase();
-
-    // Check for locale-specific gender by looking at frequency columns
-    // If a name has frequency in certain countries but different gender elsewhere,
-    // we store locale overrides
-    const localeOverrides: Record<string, string> = {};
-
-    // For simplicity, we'll detect common locale-specific patterns
-    // The full implementation would parse frequency columns
-
-    // Store the entry
-    if (!names.has(normalizedName)) {
-      names.set(normalizedName, {
-        gender,
-        localeOverrides:
-          Object.keys(localeOverrides).length > 0 ? localeOverrides : undefined,
-      });
-    } else {
-      // If we see a name again with different gender, mark as locale-specific or neutral
-      const existing = names.get(normalizedName)!;
-      if (existing.gender !== gender) {
-        // Create locale overrides for the different gender
-        if (!existing.localeOverrides) {
-          existing.localeOverrides = {};
-        }
-        // This is a simplification - full implementation would use frequency data
+    const key = name.toLowerCase();
+    let entry = weights.get(key);
+    if (entry === undefined) {
+      entry = { region: new Map(), all: new Map(), byCountry: new Map() };
+      weights.set(key, entry);
+    }
+    add(entry.region, gender, frequencyIn(line, region));
+    // A line with no frequency at all still says the name has this gender.
+    add(entry.all, gender, Math.max(1, frequencyIn(line, all)));
+    for (const [code, column] of countries) {
+      const weight = frequencyIn(line, [column]);
+      if (weight > 0) {
+        let perCountry = entry.byCountry.get(code);
+        if (perCountry === undefined) entry.byCountry.set(code, (perCountry = new Map<string, number>()));
+        add(perCountry, gender, weight);
       }
     }
   }
 
+  const names = new Map<string, NameEntry>();
+  for (const [name, entry] of weights) {
+    const gender = decideGender(entry.region) ?? decideGender(entry.all);
+    if (gender === undefined) continue;
+    const localeOverrides: Record<string, string> = {};
+    for (const [code, perCountry] of entry.byCountry) {
+      const there = decideGender(perCountry);
+      if (there !== undefined && there !== gender) localeOverrides[code] = there;
+    }
+    names.set(name, {
+      gender,
+      ...(Object.keys(localeOverrides).length > 0 ? { localeOverrides } : {}),
+    });
+  }
   return names;
 }
 
@@ -728,10 +720,12 @@ export async function loadSemanticData(): Promise<SemanticData> {
   }
 
   // Load and parse files
-  const nameDictContent = await storage.readTextFile(
-    join(dataDir, "nam_dict.txt"),
-    "latin1" // File uses ISO-8859-1 encoding
-  );
+  // The original nam_dict.txt is ISO-8859-1; the copy on Hugging Face is
+  // UTF-8. Read as latin1, "Jörg" in UTF-8 would never match.
+  let nameDictContent = await storage.readTextFile(join(dataDir, "nam_dict.txt"), "utf8");
+  if (nameDictContent.includes("\uFFFD")) {
+    nameDictContent = await storage.readTextFile(join(dataDir, "nam_dict.txt"), "latin1");
+  }
   const names = parseNameDictContent(nameDictContent);
 
   const citiesContent = await storage.readTextFile(

@@ -134,8 +134,11 @@ export async function serveCommand(options: ParsedOptions): Promise<number> {
         ner: { mode: validateNerMode(options.ner) },
         ...(options.secrets ? { secrets: { enabled: true } } : {}),
         // A service at a sandbox boundary fetches nothing: the data must be
-        // in the cache directory already, or it does not start.
-        ...(options.semantic === true ? { semantic: { enabled: true, autoDownload: false } } : {}),
+        // in the cache directory already, or it does not start. Titles stay
+        // in a person's placeholder: taking them out is for translation, and
+        // the title list holds first names too (Amir, Don), which would then
+        // go out in clear.
+        ...(options.semantic === true ? { semantic: { enabled: true, autoDownload: false, extractTitles: false } } : {}),
         tagFormat: buildTagFormatFromOptions(options),
         ...(credentials !== undefined
           ? { credentials, onCredentialUse: (event: CredentialUseEvent): void => log(formatCredentialLog(event)) }

@@ -105,6 +105,15 @@ export interface SemanticConfig {
   autoDownload?: boolean;
 
   /**
+   * Whether honorific titles (Dr., Mrs., Herr) are taken out of a person's
+   * placeholder and left in the text, for machine translation. Off, a
+   * person's placeholder covers the whole span detection found, as without
+   * semantic masking.
+   * @default true
+   */
+  extractTitles?: boolean;
+
+  /**
    * Callback for download progress
    */
   onDownloadProgress?: SemanticDownloadProgressCallback;

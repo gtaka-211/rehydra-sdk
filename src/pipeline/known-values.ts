@@ -14,7 +14,7 @@
  * and needs no detection: it is a search for known strings.
  */
 
-import type { PIIType, TagFormat } from "../types/index.js";
+import type { PIIType, SemanticAttributes, TagFormat } from "../types/index.js";
 import { DEFAULT_TAG_FORMAT } from "../types/index.js";
 import { createPIIMapKey, extractTags, generateTag, parsePIIMapKey } from "./tagger.js";
 import type { RawPIIMap } from "./tagger.js";
@@ -60,11 +60,15 @@ function worthLookingFor(value: string): boolean {
  *
  * @param texts - Anonymized texts of one session (they may hold placeholders)
  * @param piiMap - The session's map
+ * @param semanticFor - The semantic attributes a value gets in its
+ *   placeholder, for a value none of the texts holds a placeholder of: with
+ *   semantic masking, the same ones anonymize gives it
  */
 export function maskKnownValues(
   texts: string[],
   piiMap: RawPIIMap,
-  tagFormat: TagFormat = DEFAULT_TAG_FORMAT
+  tagFormat: TagFormat = DEFAULT_TAG_FORMAT,
+  semanticFor?: (type: PIIType, value: string) => SemanticAttributes | undefined
 ): KnownValuesResult {
   const countsByType: Record<string, number> = {};
   if (piiMap.size === 0) return { texts, countsByType };
@@ -93,7 +97,7 @@ export function maskKnownValues(
     const known: KnownValue = {
       value,
       type: parsed.type,
-      tag: tagByKey.get(key) ?? generateTag(parsed.type, parsed.id, undefined, tagFormat),
+      tag: tagByKey.get(key) ?? generateTag(parsed.type, parsed.id, semanticFor?.(parsed.type, value), tagFormat),
       wordStart: WORD_CHAR.test(value[0]!),
       wordEnd: WORD_CHAR.test(value[value.length - 1]!),
     };

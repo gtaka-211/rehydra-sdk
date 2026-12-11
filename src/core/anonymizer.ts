@@ -10,9 +10,11 @@ import {
   AnonymizationMode,
   DetectedEntity,
   SemanticConfig,
+  SemanticAttributes,
   SecretsConfig,
   SpanMatch,
   PIIType,
+  DetectionSource,
   TagFormat,
   DEFAULT_TAG_FORMAT,
   createDefaultPolicy,
@@ -494,6 +496,25 @@ export class Anonymizer {
     return this.credentials;
   }
 
+  /** Whether placeholders carry semantic attributes (gender, scope). */
+  get semanticMasking(): boolean {
+    return this.defaultPolicy.enableSemanticMasking;
+  }
+
+  /**
+   * The semantic attributes a value of a type gets in its placeholder, as
+   * anonymize gives them: the same value always gets the same ones. Undefined
+   * without semantic masking or for a type that has none.
+   */
+  semanticFor(type: PIIType, value: string, locale?: string): SemanticAttributes | undefined {
+    if (!this.defaultPolicy.enableSemanticMasking) return undefined;
+    const [span] = enrichSemantics(
+      [{ type, start: 0, end: value.length, confidence: 1, source: DetectionSource.REGEX, text: value }],
+      { locale: locale !== undefined ? locale.split("-")[0] : undefined },
+    );
+    return span?.semantic;
+  }
+
   /**
    * Initializes the anonymizer
    * Downloads NER model and semantic data if needed and loads them
@@ -705,16 +726,17 @@ export class Anonymizer {
       normalizedText
     );
 
-    // Step 4.5: Merge adjacent title+name PERSON spans (if semantic masking enabled)
-    // This fixes NER models that split "Mrs. Smith" into two entities
-    const mergedMatches: SpanMatch[] =
-      effectivePolicy.enableSemanticMasking === true
-        ? mergeAdjacentTitleSpans(resolvedMatches, normalizedText)
-        : resolvedMatches;
+    // Step 4.5: Merge adjacent title+name PERSON spans (if semantic masking
+    // enabled with titles extracted). This fixes NER models that split
+    // "Mrs. Smith" into two entities
+    const titles = effectivePolicy.enableSemanticMasking === true && this.semanticConfig.extractTitles !== false;
+    const mergedMatches: SpanMatch[] = titles
+      ? mergeAdjacentTitleSpans(resolvedMatches, normalizedText)
+      : resolvedMatches;
 
-    // Step 4.6: Extract titles from PERSON entities (if semantic masking enabled)
+    // Step 4.6: Extract titles from PERSON entities (same condition)
     // This strips honorific titles (Dr., Mrs., etc.) so they remain visible for translation
-    const titleExtractedMatches = effectivePolicy.enableSemanticMasking
+    const titleExtractedMatches = titles
       ? extractTitlesFromSpans(mergedMatches, normalizedText)
       : mergedMatches;
 

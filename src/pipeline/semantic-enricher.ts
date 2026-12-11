@@ -240,6 +240,13 @@ function lookupLocationTypeSync(
  * ```
  */
 export function inferGender(name: string, locale?: string): GenderResult {
+  // A form of address inside the name says it outright ("Frau Kim Weber"),
+  // whatever the first name's gender usually is.
+  const title = /^(herrn?|mr\.?|frau|mrs\.?|ms\.?|miss)\s+\S/i.exec(name.trim())?.[1]?.toLowerCase();
+  if (title !== undefined) {
+    return { gender: title.startsWith("herr") || title.startsWith("mr.") || title === "mr" ? "male" : "female", confidence: 1.0, source: "database" };
+  }
+
   // Extract first name (handles "John Smith" -> "John")
   const firstName = extractFirstName(name);
   if (firstName === null || firstName === "") {

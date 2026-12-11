@@ -218,6 +218,7 @@ export function createRehydraFetch(
             anonymizedTexts,
             await decryptPIIMap(stored.piiMap, await config.keyProvider.getKey()),
             tagFormat,
+            (type, value) => anonymizer.semanticFor(type, value, config.locale),
           );
           anonymizedTexts.splice(0, anonymizedTexts.length, ...known.texts);
           for (const [type, count] of Object.entries(known.countsByType)) {
@@ -258,7 +259,7 @@ export function createRehydraFetch(
             ? credentialSection === ""
               ? config.systemInstruction
               : `${config.systemInstruction}\n\n${credentialSection}`
-            : buildPIISystemInstruction(tagFormat, credentials);
+            : buildPIISystemInstruction(tagFormat, credentials, { semantic: anonymizer.semanticMasking });
         anonymizedBody = provider.injectSystemInstruction(
           anonymizedBody,
           instruction,
