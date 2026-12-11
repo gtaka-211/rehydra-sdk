@@ -133,6 +133,9 @@ export async function serveCommand(options: ParsedOptions): Promise<number> {
       anonymizer: {
         ner: { mode: validateNerMode(options.ner) },
         ...(options.secrets ? { secrets: { enabled: true } } : {}),
+        // A service at a sandbox boundary fetches nothing: the data must be
+        // in the cache directory already, or it does not start.
+        ...(options.semantic === true ? { semantic: { enabled: true, autoDownload: false } } : {}),
         tagFormat: buildTagFormatFromOptions(options),
         ...(credentials !== undefined
           ? { credentials, onCredentialUse: (event: CredentialUseEvent): void => log(formatCredentialLog(event)) }
@@ -188,6 +191,7 @@ export async function serveCommand(options: ParsedOptions): Promise<number> {
       "",
       `  Listening   ${green(address)}`,
       `  NER         ${options.ner === "disabled" ? dim("disabled") : green(options.ner)}`,
+      `  Semantic    ${options.semantic === true ? green("gender and scope in placeholders") : dim("off")}`,
       `  Storage     ${options.db !== undefined ? green(options.db) : dim("in memory")}`,
       ...(credentials !== undefined ? [`  Credentials ${green(Object.keys(credentials).join(", "))}`] : []),
       ...Object.entries(upstreams ?? {}).map(

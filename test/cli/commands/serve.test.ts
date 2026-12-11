@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { request } from "node:http";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseUpstreams, serveCommand } from "../../../src/cli/commands/serve.js";
@@ -159,6 +159,57 @@ describe("serveCommand", { timeout: 20000 }, () => {
     expect(await stop()).toBe(0);
     expect(stderr).toContain(`Storage     ${db}`);
     expect(existsSync(db)).toBe(true);
+  });
+
+  it("should put a person's gender in placeholders with --semantic, from data it does not fetch", async () => {
+    const cache = join(dir, "cache");
+    const data = join(cache, "rehydra", "semantic-data");
+    mkdirSync(data, { recursive: true });
+    writeFileSync(join(data, "nam_dict.txt"), "# names\nM  Kristof                            5 1\nF  Anna                               7\n");
+    writeFileSync(
+      join(data, "cities15000.txt"),
+      "2950159\tBerlin\tBerlin\tBerlino\t52.52\t13.41\tP\tPPLC\tDE\t\t16\t00\t11000\t11000000\t3426354\t\t74\tEurope/Berlin\t2024-01-01\n",
+    );
+    writeFileSync(join(data, "countryInfo.txt"), "#ISO\nDE\tDEU\t276\tGM\tGermany\tBerlin\t357021\t82927922\tEU\n");
+    const before = process.env["XDG_CACHE_HOME"];
+    process.env["XDG_CACHE_HOME"] = cache;
+    try {
+      const port = randomPort();
+      const stop = await start(options({ port, token: TOKEN, semantic: true }));
+      const base = `http://127.0.0.1:${port}/v1/sessions/semantic`;
+      const headers = {
+        Authorization: `Bearer ${TOKEN}`,
+        "Content-Type": "application/json",
+        "X-Rehydra-Policy": JSON.stringify({ dictionaries: [{ type: "PERSON", terms: ["Kristof"] }] }),
+      };
+      const answer = (await (
+        await fetch(`${base}/anonymize`, { method: "POST", headers, body: JSON.stringify({ text: "Kristof called." }) })
+      ).json()) as { text: string };
+      expect(answer.text).toBe('<PII type="PERSON" gender="male" id="1"/> called.');
+      const restored = (await (
+        await fetch(`${base}/rehydrate`, { method: "POST", headers, body: JSON.stringify({ text: answer.text, caller: "display" }) })
+      ).json()) as { text: string };
+      expect(restored.text).toBe("Kristof called.");
+
+      expect(await stop()).toBe(0);
+      expect(stderr).toContain("Semantic    gender and scope in placeholders");
+    } finally {
+      if (before === undefined) delete process.env["XDG_CACHE_HOME"];
+      else process.env["XDG_CACHE_HOME"] = before;
+    }
+  });
+
+  it("should refuse to start with --semantic when the data is not there", async () => {
+    const before = process.env["XDG_CACHE_HOME"];
+    process.env["XDG_CACHE_HOME"] = join(dir, "empty");
+    try {
+      await expect(serveCommand(options({ port: randomPort(), token: TOKEN, semantic: true, quiet: true }))).rejects.toThrow(
+        /Semantic masking is enabled but data files are not available/,
+      );
+    } finally {
+      if (before === undefined) delete process.env["XDG_CACHE_HOME"];
+      else process.env["XDG_CACHE_HOME"] = before;
+    }
   });
 
   it("should print nothing with --quiet", async () => {

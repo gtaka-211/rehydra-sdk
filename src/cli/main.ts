@@ -36,6 +36,7 @@ export interface ParsedOptions {
   db?: string;
   "redact-tools"?: string;
   "forward-headers"?: string;
+  semantic?: boolean;
 }
 
 const HELP_TEXT = `
@@ -77,6 +78,8 @@ ${bold("OPTIONS")}
       --db <file>          SQLite file for session PII maps; needs --key (serve)
       --redact-tools <list> Comma-separated tools whose arguments keep placeholders (serve)
       --forward-headers <list> Request headers passed on to an upstream, or "all" (serve)
+      --semantic           Placeholders say a person's gender and a place's scope, from the
+                           semantic data in the cache directory; never downloaded (serve)
       --no-color           Disable colored output
       --verbose            Show detection details
   -q, --quiet              Suppress non-essential output
@@ -148,6 +151,7 @@ export async function run(argv: string[] = process.argv.slice(2)): Promise<numbe
         db: { type: "string" },
         "redact-tools": { type: "string" },
         "forward-headers": { type: "string" },
+        semantic: { type: "boolean", default: false },
         "no-color": { type: "boolean", default: false },
         verbose: { type: "boolean", default: false },
         quiet: { type: "boolean", short: "q", default: false },
@@ -213,6 +217,7 @@ export async function run(argv: string[] = process.argv.slice(2)): Promise<numbe
     db: values["db"] as string | undefined,
     "redact-tools": values["redact-tools"] as string | undefined,
     "forward-headers": values["forward-headers"] as string | undefined,
+    semantic: values["semantic"] === true,
   };
 
   switch (command) {
